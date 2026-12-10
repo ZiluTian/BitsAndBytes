@@ -1,3 +1,11 @@
+---
+title: "How conv2d is lowered on Google TPU (TorchTPU)"
+date: 2026-11-01 13:00:00 +0100
+permalink: /torchtpu-conv2d-lowering/
+tags: [pytorch, compiler, tpu, xla]
+description: "File-level trace of one F.conv2d through TorchTPU: ATen dispatcher → deferred op → StableHLO emission → XLA compile → PjRT runtime. Verified against google-pytorch/torch_tpu @ main and openxla/xla @ main."
+---
+
 # How `conv2d` is lowered on Google TPU (TorchTPU)
 
 > A file-level trace of a single `F.conv2d` call — from Python down to the TPU

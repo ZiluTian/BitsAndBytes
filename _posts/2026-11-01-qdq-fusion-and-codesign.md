@@ -1,3 +1,11 @@
+---
+title: "Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins"
+date: 2026-11-01 10:00:00 +0100
+permalink: /qdq-fusion-and-codesign/
+tags: [quantization, triton, compiler]
+description: "Making a quantized reference model's forward fast without changing a single result: a fused quantize/dequantize Triton kernel (bit-exact by construction), on-device calibration min/max, and cached bounds — with per-forward launch and sync budgets."
+---
+
 # Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins
 
 > Implementation notes on making a quantized reference model's forward fast **without changing a single
@@ -5,7 +13,7 @@
 > compiler that consumes it. The centerpiece is a fused **quantize/dequantize (Q/DQ)** Triton kernel; the rest
 > is a set of bit-exact co-design changes that kill the kernel-launch and host↔device sync storms. Every change
 > is result-bit-exact and stays hardware-legal. The implementation half of
-> ["make the tuner faster"](making-the-tuner-faster.md) — those "same answer, faster" wins, at the compiler level.
+> ["make the tuner faster"]({{ site.baseurl }}/making-the-tuner-faster/) — those "same answer, faster" wins, at the compiler level.
 > Measured 2026-10, A/B/A on the same host.
 
 ---

@@ -1,9 +1,17 @@
+---
+title: "How conv2d is lowered: GPU (cuDNN) vs TPU (TorchTPU/XLA), side by side"
+date: 2026-11-01 14:00:00 +0100
+permalink: /cuda-vs-tpu-conv2d-comparison/
+tags: [pytorch, compiler, gpu, tpu]
+description: "Same ATen funnel, two roads at the convolution dispatch: in-tree CUDA-key kernels calling closed cuDNN per op vs out-of-tree TorchTPU kernels deferring to StableHLO, compiled per graph. 15 comparison axes."
+---
+
 # How `conv2d` is lowered: GPU (cuDNN) vs TPU (TorchTPU/XLA), side by side
 
 > A comparison of the two companion traces:
-> [cudnn-conv2d-lowering.md](cudnn-conv2d-lowering.md) (PyTorch → cuDNN, verified
+> [cudnn-conv2d-lowering.md]({{ site.baseurl }}/cudnn-conv2d-lowering/) (PyTorch → cuDNN, verified
 > against `pytorch/pytorch` @ `cb9eb4b`, 2026-11-01) and
-> [torchtpu-conv2d-lowering.md](torchtpu-conv2d-lowering.md) (TorchTPU → XLA,
+> [torchtpu-conv2d-lowering.md]({{ site.baseurl }}/torchtpu-conv2d-lowering/) (TorchTPU → XLA,
 > verified against `google-pytorch/torch_tpu` @ `main` and `openxla/xla` @ `main`,
 > 2026-11-01). Line numbers refer to those revisions; symbol names and file paths
 > are the stable anchors.
@@ -113,7 +121,7 @@ preparation, StableHLO emission, cache keying, PjRT plumbing.
   which you can print (`--xla_dump_hlo_as_text`), fingerprint (the 192-bit
   cache key *is* a fingerprint of it), and diff. Your forward conv is literally
   the five-line `stablehlo.convert ×2 / convolution / broadcast_in_dim / add`
-  module shown in the [TPU doc](torchtpu-conv2d-lowering.md).
+  module shown in the [TPU doc]({{ site.baseurl }}/torchtpu-conv2d-lowering/).
 
 Consequence: on the TPU road, *the program is the artifact*; on the GPU road,
 *the data layout + algo number* are the artifacts.
@@ -395,7 +403,7 @@ A few points where the two roads are structurally the same:
    both sides — this comparison does not apply to them.
 3. On the GPU side, the **cuDNN v8 Frontend/Backend API is the default**; the
    classic v7 API is retained behind `TORCH_CUDNN_V8_API_DISABLED=1`. Both are
-   traced in the [cuDNN doc](cudnn-conv2d-lowering.md).
+   traced in the [cuDNN doc]({{ site.baseurl }}/cudnn-conv2d-lowering/).
 4. Both closed stages (libcudnn, libtpu): every claim about them is about what
    is publicly *observable* (kernel names, debug logs, HLO dumps), not about
    their internals.
@@ -405,8 +413,8 @@ A few points where the two roads are structurally the same:
 ## Source anchors for this comparison
 
 The full source indices are in the two companion docs
-([cuDNN](cudnn-conv2d-lowering.md#source-index),
-[TPU](torchtpu-conv2d-lowering.md#source-index)); the fork and the
+([cuDNN]({{ site.baseurl }}/cudnn-conv2d-lowering/#source-index),
+[TPU]({{ site.baseurl }}/torchtpu-conv2d-lowering/#source-index)); the fork and the
 comparison-critical lines:
 
 | Concern | GPU (`pytorch/pytorch` @ `cb9eb4b`) | TPU (`google-pytorch/torch_tpu` @ `main`) |

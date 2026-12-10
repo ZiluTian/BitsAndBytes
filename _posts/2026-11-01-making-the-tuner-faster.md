@@ -1,3 +1,11 @@
+---
+title: "When the customer says \"make the tuner faster\""
+date: 2026-11-01 11:00:00 +0100
+permalink: /making-the-tuner-faster/
+tags: [quantization, tuner, performance]
+description: "Field note on taking a mixed-precision PTQ tuner from \"too slow\" to provably faster on a real customer detector: profiled, found it CPU/IO-bound, shipped bit-exact fixes → 8.4× wall, all bit-identical."
+---
+
 # When the customer says "make the tuner faster"
 
 > A field note on taking a mixed-precision PTQ tuner from *"too slow"* to *provably* faster — on a real
@@ -96,7 +104,7 @@ speedup that changes the answer isn't a speedup, it's a regression.
 Because every change is AP-invariant, the speedup carries no accuracy cost — and, checked directly, the
 keep/revert decisions and every ladder verdict are unchanged. The implementation of these — the fused Q/DQ kernel
 and the rest of the bit-exact compiler-side co-design changes, with per-forward budgets and invariants — is the
-subject of [Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins](qdq-fusion-and-codesign.md).
+subject of [Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins]({{ site.baseurl }}/qdq-fusion-and-codesign/).
 
 ## The numbers
 

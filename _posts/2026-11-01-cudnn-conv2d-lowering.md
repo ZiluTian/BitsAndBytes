@@ -1,9 +1,17 @@
+---
+title: "How conv2d is lowered on a GPU (PyTorch → cuDNN)"
+date: 2026-11-01 12:00:00 +0100
+permalink: /cudnn-conv2d-lowering/
+tags: [pytorch, compiler, gpu, cudnn]
+description: "File-level trace of one F.conv2d through PyTorch's native CUDA backend: ATen funnel → aten::cudnn_convolution → cuDNN v8 Frontend API → closed libcudnn kernel selection → CUDA stream. Verified against pytorch/pytorch @ cb9eb4b."
+---
+
 # How `conv2d` is lowered on a GPU (PyTorch → cuDNN)
 
 > A file-level trace of a single `F.conv2d` call — from Python down to the CUDA
 > stream — through PyTorch's native CUDA backend and the NVIDIA **cuDNN**
 > runtime. The counterpart to
-> [torchtpu-conv2d-lowering.md](torchtpu-conv2d-lowering.md); the two
+> [torchtpu-conv2d-lowering.md]({{ site.baseurl }}/torchtpu-conv2d-lowering/); the two
 > documents share Stage 0 and diverge at the `convolution` dispatch.
 >
 > Verified against the actual source of
@@ -382,7 +390,7 @@ exchanged). cuDNN provides *dedicated* bwd-data and bwd-filter calls — the
 same adjoint mathematics, pre-implemented by NVIDIA as kernels. TorchTPU,
 having no such kernels in its IR, instead emits adjoint
 `stablehlo.convolution`s with flipped dimension numbers.
-([Comparison doc](cuda-vs-tpu-conv2d-comparison.md).)
+([Comparison doc]({{ site.baseurl }}/cuda-vs-tpu-conv2d-comparison/).)
 
 **Non-cuDNN fallbacks** (when the cuDNN gates fail):
 `ConvBackend::CudaDepthwise2d/3d` (custom depthwise kernels,

@@ -1,3 +1,11 @@
+---
+title: "Earley vs LALR(1): what Lark's default parser actually is, in pseudocode"
+date: 2026-12-10 08:00:00 +0000
+permalink: /lark-earley-vs-lalr/
+tags: [parsing, python, quantization]
+description: "Chart-parser pseudocode (items, predict/scan/complete, SPPF) vs the table-driven LALR(1) machine, the ambiguous grammar that separates them, and a Quartz field note: ~35–40× per parse from a one-line switch, byte-identical."
+---
+
 # Earley vs LALR(1): what Lark's default parser actually is, in pseudocode
 
 A naming note first. There is no parsing algorithm called "LARK". **Lark** is the name of a Python parsing library ([lark-parser.org](https://lark-parser.readthedocs.io/)); its **default algorithm is Earley**, and **LALR(1)** is the opt-in alternative you get with `Lark(grammar, parser='lalr')`. So the real comparison is Earley vs LALR(1) — two very different machines for the same job. Here is both, in pseudocode, closing with a field note on the 35–40× switch made in the Quartz qconfig solver.
