@@ -1,0 +1,29 @@
+---
+layout: default
+---
+<header class="home-header">
+  <h1>{{ site.title | escape }}</h1>
+  <p class="tagline">{{ site.description }}</p>
+</header>
+
+<ul class="post-list">
+  {%- for post in site.posts %}
+  <li>
+    <article class="post-item">
+      <h2><a href="{{ post.url | relative_url }}">{{ post.title | escape }}</a></h2>
+      <p class="meta">
+        <time datetime="{{ post.date | date_to_xmlschema }}">{{ post.date | date: "%B %-d, %Y" }}</time>
+        {%- if post.tags.size > 0 %}
+          &nbsp;·&nbsp;
+          {%- for t in post.tags %}
+            <span class="tag">#{{ t }}</span>
+          {%- endfor %}
+        {%- endif %}
+      </p>
+      {%- if post.description %}
+      <p class="desc">{{ post.description | escape }}</p>
+      {%- endif %}
+    </article>
+  </li>
+  {%- endfor %}
+</ul>

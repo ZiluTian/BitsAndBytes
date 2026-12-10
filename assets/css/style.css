@@ -1,0 +1,258 @@
+/* ==========================================================================
+   BitsAndBytes — hand-rolled stylesheet, no framework.
+   Light/dark via prefers-color-scheme (CSS variables).
+   Syntax-highlighting token colors are appended below this marker
+   (generated with pygments: 'default' for light, a dark style for the
+   media query).
+   ========================================================================== */
+
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --link: #0969da;
+  --border: #d1d9e0;
+  --code-bg: #f6f8fa;
+  --inline-code-bg: #eff1f3;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --link: #4493f8;
+    --border: #3d444d;
+    --code-bg: #151b23;
+    --inline-code-bg: #262c36;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans",
+        Helvetica, Arial, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+
+.wrap {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+  width: 100%;
+}
+
+main.wrap { flex: 1 0 auto; }
+
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* --- header --- */
+
+.site-header {
+  border-bottom: 1px solid var(--border);
+  padding: 0.85rem 0;
+  margin-bottom: 2.4rem;
+}
+
+.header-inner {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1.25rem;
+  flex-wrap: wrap;
+}
+
+.site-title {
+  font-weight: 700;
+  font-size: 1.15rem;
+  color: var(--fg);
+  letter-spacing: -0.01em;
+}
+
+.site-title:hover { color: var(--link); text-decoration: none; }
+
+.site-nav { display: flex; gap: 1.1rem; font-size: 0.95rem; }
+.site-nav a { color: var(--muted); }
+.site-nav a:hover { color: var(--link); text-decoration: none; }
+
+/* --- footer --- */
+
+.site-footer {
+  border-top: 1px solid var(--border);
+  margin-top: 3.5rem;
+  padding: 1.2rem 0 2.2rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.site-footer p { margin: 0; }
+
+/* --- home --- */
+
+.home-header h1 {
+  font-size: 1.9rem;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.45rem;
+}
+
+.tagline { color: var(--muted); margin: 0 0 2.2rem; font-size: 1.02rem; }
+
+.post-list { list-style: none; margin: 0; padding: 0; }
+
+.post-list > li {
+  border-top: 1px solid var(--border);
+  padding: 1.15rem 0;
+}
+
+.post-list > li:first-child { border-top: 0; padding-top: 0.1rem; }
+
+.post-item h2 {
+  font-size: 1.16rem;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  margin: 0 0 0.3rem;
+}
+
+.post-item h2 a { color: var(--fg); }
+.post-item h2 a:hover { color: var(--link); text-decoration: none; }
+
+.desc { margin: 0.35rem 0 0; font-size: 0.97rem; }
+
+/* --- meta line / tags --- */
+
+.meta { color: var(--muted); font-size: 0.88rem; margin: 0; }
+.tag { color: var(--muted); font-size: 0.85rem; }
+
+/* --- post / page body --- */
+
+.post-header .meta { margin-bottom: 1.6rem; }
+
+.post-body { overflow-wrap: break-word; }
+
+.post-body h1 {
+  font-size: 1.72rem;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  margin: 0 0 1.1rem;
+}
+
+.post-body h2 {
+  font-size: 1.28rem;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  margin: 2.3rem 0 0.8rem;
+}
+
+.post-body h3 { font-size: 1.08rem; margin: 1.9rem 0 0.6rem; }
+
+.post-body p,
+.post-body ul,
+.post-body ol { margin: 0 0 1.05rem; }
+
+.post-body li { margin: 0.3rem 0; }
+.post-body li > p { margin: 0 0 0.5rem; }
+
+.post-body blockquote {
+  margin: 1.1rem 0;
+  padding: 0.15rem 1.1rem;
+  color: var(--muted);
+  border-left: 3px solid var(--border);
+}
+
+.post-body blockquote > :last-child { margin-bottom: 0.3rem; }
+
+.post-body hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 2.2rem 0;
+}
+
+.post-body img { max-width: 100%; height: auto; }
+
+.page > h1 {
+  font-size: 1.72rem;
+  letter-spacing: -0.02em;
+  margin: 0 0 1.1rem;
+}
+
+.post-footer {
+  margin-top: 2.6rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.95rem;
+}
+
+/* --- code --- */
+
+code, kbd, pre, samp {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+               "Liberation Mono", monospace;
+}
+
+.post-body :not(pre) > code {
+  background: var(--inline-code-bg);
+  padding: 0.15em 0.38em;
+  border-radius: 6px;
+  font-size: 0.86em;
+}
+
+.post-body pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.9rem 1.05rem;
+  overflow-x: auto;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  margin: 0 0 1.15rem;
+}
+
+.post-body pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+  border-radius: 0;
+}
+
+/* rouge/pygments wrapper divs: backgrounds stay on <pre> only, whatever
+   nesting the highlighter emits (div.highlight > pre, or pre.highlight) */
+.highlight,
+.highlighter-rouge { background: transparent; }
+pre.highlight { background: var(--code-bg); }
+
+/* --- tables --- */
+
+.post-body table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 1.15rem;
+  font-size: 0.92rem;
+  max-width: 100%;
+}
+
+.post-body th,
+.post-body td {
+  border: 1px solid var(--border);
+  padding: 0.4rem 0.7rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.post-body th { background: var(--code-bg); }
+
+/* === syntax highlighting (appended below by the generator) === */

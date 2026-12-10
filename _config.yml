@@ -1,0 +1,31 @@
+# Site
+title: BitsAndBytes
+description: >-
+  Random bits and bytes that I find interesting to document — technical notes
+  and source-level code traces, usually with version pins and measurements.
+author: Ruby Tian
+
+# GitHub Pages project site: the repo name becomes the baseurl.
+# (GitHub Pages sets url/baseurl automatically at build time; explicit values
+# keep feed.xml, sitemap and local builds consistent.)
+url: "https://zilitian.github.io"
+baseurl: "/BitsAndBytes"
+
+# Build
+markdown: kramdown
+plugins:
+  - jekyll-feed
+  - jekyll-sitemap
+
+defaults:
+  - scope:
+      path: ""
+      type: posts
+    values:
+      layout: post
+
+exclude:
+  - README.md
+  - Gemfile
+  - Gemfile.lock
+  - vendor/

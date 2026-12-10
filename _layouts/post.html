@@ -1,0 +1,22 @@
+---
+layout: default
+---
+<article class="post">
+  <header class="post-header">
+    <p class="meta">
+      <time datetime="{{ page.date | date_to_xmlschema }}">{{ page.date | date: "%B %-d, %Y" }}</time>
+      {%- if page.tags.size > 0 %}
+        &nbsp;·&nbsp;
+        {%- for t in page.tags %}
+          <span class="tag">#{{ t }}</span>
+        {%- endfor %}
+      {%- endif %}
+    </p>
+  </header>
+  <div class="post-body">
+    {{ content }}
+  </div>
+  <footer class="post-footer">
+    <p><a href="{{ '/' | relative_url }}">← All posts</a></p>
+  </footer>
+</article>
