@@ -3,7 +3,7 @@
 Random bits and bytes that I find interesting to document — technical notes
 and source-level code traces.
 
-📖 **These notes are also a website:** [zilitian.github.io/BitsAndBytes](https://zilitian.github.io/BitsAndBytes/) — Jekyll on GitHub Pages; the articles live in [`_posts/`](_posts/).
+📖 **These notes are also a website:** [zilutian.github.io/BitsAndBytes](https://zilutian.github.io/BitsAndBytes/) — Jekyll on GitHub Pages; the articles live in [`_posts/`](_posts/).
 
 ## Docs
 

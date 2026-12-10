@@ -8,7 +8,7 @@ author: Ruby Tian
 # GitHub Pages project site: the repo name becomes the baseurl.
 # (GitHub Pages sets url/baseurl automatically at build time; explicit values
 # keep feed.xml, sitemap and local builds consistent.)
-url: "https://zilitian.github.io"
+url: "https://zilutian.github.io"
 baseurl: "/BitsAndBytes"
 
 # Build
