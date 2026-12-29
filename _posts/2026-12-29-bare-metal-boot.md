@@ -1,12 +1,12 @@
 ---
-title: "Where Did fence.i Go? From Source Code to main on Bare Metal"
+title: "Firmware programming on RISC-V"
 date: 2026-12-29 00:00:00 +0000
 permalink: /bare-metal-boot/
 tags: [riscv, bare-metal, firmware]
 description: "Trace a missing instruction through the linker, a download tool, a four-instruction boot stub, the trap table and the clock circuit that gets the CPU up to speed."
 ---
 
-# Where Did fence.i Go? From Source Code to main on Bare Metal
+# Firmware programming on RISC-V
 
 The CPU is supposed to execute `fence.i` before it enters my freshly downloaded firmware. I disassemble the entire executable and search for the instruction. Nothing. Did the linker throw it away?
 
