@@ -178,7 +178,9 @@ trap_table:
 .option pop
 ```
 
-`.section` groups bytes for the linker. `.global` makes a symbol visible across object files. Here startup defines and exports `_start`. The reference in vectors can remain undefined until link time. Writing `.global _start` there too is optional. You can see the difference with `nm` — look for `U` in the referring object and `T` in the object defining the code.
+In `vectors.S`, `.section .text.reset, "ax"` groups the reset code into an executable section for the linker. The label `reset_vector:` defines the address of the jump, and `.global reset_vector` makes that name visible to other object files.
+
+Look at the jump itself. `j _start` **refers to** `_start`, but there's no `_start:` label in this file. The assembler leaves a reference in `vectors.o` for the linker to resolve. Where does the destination come from?
 
 ## Prepare the C runtime
 
@@ -209,7 +211,27 @@ _start:
 3:  j     3b               # stop here if main returns
 ```
 
-`1b` means the nearest label 1 going backwards. `2f` means the next label 2 going forwards. The loop stores zero in each byte of the half-open range `[bss_begin, bss_end)`. It also handles an empty range. We assume the early instructions and RAM accesses are valid. Masking interrupts cannot prevent a synchronous fault before we install the trap table.
+The answer is in two adjacent lines of `startup.S`. **`.global _start` exports the name**, and **`_start:` defines its address** at the first instruction, `csrci mstatus, 8`. If we omitted `.global _start` here, the label would be local to `startup.o`. The linker couldn't use it to resolve the jump from `vectors.o`.
+
+You can see both sides before linking. Run these commands in the example directory.
+
+**Terminal · inspect the two object files**
+
+```sh
+make vectors.o startup.o
+llvm-nm -A vectors.o startup.o | grep ' _start$'
+```
+
+**Expected output**
+
+```text
+vectors.o:          U _start
+startup.o: 00000000 T _start
+```
+
+`U` means `vectors.o` needs a definition from elsewhere. Uppercase `T` means `startup.o` supplies a global definition in a code section. The zeros tell us that `_start` begins at offset zero within its input section. The linker will assign its final address when it places that section in RAM.
+
+Now follow the instructions after `_start:`. `1b` means the nearest label 1 going backwards. `2f` means the next label 2 going forwards. The loop stores zero in each byte of the half-open range `[bss_begin, bss_end)`. It also handles an empty range. We assume the early instructions and RAM accesses are valid. Masking interrupts cannot prevent a synchronous fault before we install the trap table.
 
 In the emulator the serial port and timebase are ready at boot. `platform_init` in `platform.c` sets the first timer deadline and enables interrupts. A handler may run before the first instruction of `main`, so both globals must already be usable.
 
