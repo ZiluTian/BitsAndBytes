@@ -14,7 +14,7 @@ Consider two consecutive layers in a neural network. A convolution produces an i
 
 That question shaped how I added CUDA support to a simulator for a neural network accelerator. The simulator lets engineers check how a model will behave on the target hardware. A native library already provided CUDA implementations of the operations. My task was to make them available to a Python runtime that had always managed its data in CPU memory.
 
-The hardest bug surfaced when the last Python object referring to a GPU buffer disappeared. The reference count reached zero, yet the simulator was about to use the buffer. Understanding how that could happen required following the same address through Python and C.
+One failure surfaced when the last Python object referring to a GPU buffer disappeared. The reference count reached zero, yet the simulator was about to use the buffer. Understanding how that could happen required following the same address through Python and C.
 
 The runtime had to keep working for users without a GPU. For users who selected CUDA, it had to produce the same results even when Python inspected an intermediate value, changed an input or reused a buffer for a different layer.
 
@@ -62,6 +62,28 @@ select_backend(target, requested_backend):
 The last two checks protect the meaning of a test result. If a machine has a CPU-only library or an unusable GPU, a successful CPU run would tell us nothing about CUDA support. An explicit CUDA request therefore fails at startup when the required backend is unavailable.
 
 The Python bindings exposed a small set of memory operations, including allocation, release and copies in each direction. I put the synchronization decisions in the runtime's buffer handling so that individual layers could continue to use the existing operator interface.
+
+## A crash on the first operation
+
+One release of the packaged CUDA libraries crashed on the first operation of every model. The failure was a segmentation fault, which means the CPU tried to access memory it could not legally read or write.
+
+The common factor was a diagnostic feature in the packaged build. It recorded tensor contents during execution. In the CPU simulator, the diagnostic routine could read the bytes directly from a buffer address. The CUDA build passed it an address in GPU memory. The CPU tried to read that address as if it pointed to ordinary host memory.
+
+```text
+    Native operation receives a valid GPU address
+                       │
+                       ├── GPU computation can use this address
+                       │
+                       └── CPU diagnostic reads it directly
+                                       │
+                                segmentation fault
+```
+
+I rebuilt the libraries with tensor dumping disabled. A diagnostic tool that needs to inspect this data would have to copy it into CPU-accessible memory first.
+
+The failure also changed how I tested releases. I added a check that inspects the packaged binaries for calls to the unsafe diagnostic routine from the simulator entry point. It runs even on machines without a GPU. I paired it with a small model run in separate CPU and CUDA processes so each test loads its own library from a clean state. The binary check catches the original build mistake. The model run checks whether the delivered library actually works.
+
+This crash involved a valid pointer used by the wrong processor. A second failure involved a pointer that had already been freed. To explain how that happened, it helps to look at how the simulator shares memory.
 
 ## Two views can describe the same memory
 
@@ -229,9 +251,45 @@ Two details are easy to miss in a shorter version of this code.
 
 The reference count alone cannot distinguish these cases. A new view at the same address might be reading a result just produced by the GPU, or it might be supplying a new input. The write notification tells the runtime which case it is.
 
-## What happens when the simulator reloads?
+## Why the first run could pass and the next one could be wrong
 
-A short test that starts a process, runs a model and exits can hide a memory leak. In a longer session, the runtime may unload one simulator library and load another while the GPU context remains alive. Unloading the library can remove the only record of a device allocation without freeing the allocation itself.
+Retaining mirrors fixed the lifetime problem, but it also made the simulator dependent on every writer reporting changes. One path updated quantization coefficients through a raw C pointer. The write went straight into the host block, bypassing the Python view that normally recorded the change.
+
+On the first run, a newly created mirror always needs an upload. That initial copy can hide the missing notification. Consider what happens when the same model runs again with a different scale.
+
+| Event | Scale in CPU memory | Scale in GPU memory |
+|---|---:|---:|
+| First run uploads the coefficients | 4 | 4 |
+| Native code writes a new scale directly | 8 | 4 |
+| Next operation sees no pending upload | 8 | 4 |
+
+Both addresses are valid. The GPU can complete the operation successfully using the previous run's coefficients. The values in the table are illustrative, but the missing notification is specific to the direct-write path.
+
+I added the notification where the write actually happens. Updating the registry by host address makes the change visible to every view of the block.
+
+```text
+write_coefficients_directly(host_address, new_values)
+entry = registry.lookup(host_address)
+if entry exists:
+    entry.host_is_newer = true
+    entry.device_is_newer = false
+```
+
+A focused regression test for this failure needs two different inputs or coefficient sets in the **same process**, with the same backing block. Running the same input twice can give the expected answer even when the second upload is missing.
+
+### When C holds a copy of the descriptor
+
+A related issue affected weights prepared before the CUDA library was loaded. During model construction, a native structure received a copy of the weight descriptor. At that point the device address was empty. Attaching a mirror later updated the original descriptor, but the copy embedded in the native structure still held the old address.
+
+I refreshed the embedded descriptor before CUDA execution. Replacing the entire descriptor also overwrote a format-specific adjustment made during construction, so I had to reapply that adjustment to the fresh copy. I kept this refresh specific to CUDA to preserve the existing CPU behavior.
+
+These failures called for different fixes. When a coefficient changed, the runtime had to move new **data** to the GPU. When the descriptor changed, the runtime had to give C the right **address**. Repeating a data transfer cannot repair a descriptor that still points elsewhere.
+
+## A leak that only appeared across library reloads
+
+Keeping device memory alive solved the use-after-free, but my initial design assumed the simulator library would stay loaded for the life of the process. That assumption held in a one-model test. It failed when the runtime switched targets and loaded a different library without exiting.
+
+The GPU context survived the switch. The previous library's workspace pointers and mirror registry became unreachable while their allocations still occupied GPU memory. Repeating the switch could accumulate another set of allocations each time.
 
 I moved reclamation of the registered mirrors to library teardown. This is a point at which the caller must have finished using the native operation state. Any results needed on the CPU must already have been downloaded. Cleanup discards device-only data.
 
