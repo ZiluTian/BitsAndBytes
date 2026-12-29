@@ -1,12 +1,12 @@
 ---
-title: "When an LLM calls a tool, who actually waits?"
+title: "Tool calls in LLM"
 date: 2026-11-22 12:00:00 +0100
 permalink: /how-llm-tool-calling-works/
 tags: [llm, inference, serving]
 description: "Trace a weather query across two model requests: next-token logits, grammar masks, application dispatch, and which latency belongs to the tool."
 ---
 
-# When an LLM calls a tool, who actually waits?
+# Tool calls in LLM
 
 If a language model takes tokens as input and predicts the next token, where does a function call fit? Take a weather app: at what point does predicting text about the weather turn into querying a forecast service?
 
