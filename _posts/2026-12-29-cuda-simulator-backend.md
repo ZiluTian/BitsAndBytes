@@ -3,26 +3,24 @@ title: "Adding CUDA to a CPU Simulator Without Copying Every Layer Back"
 date: 2026-12-29 03:00:00 +0000
 permalink: /cuda-simulator-backend/
 tags: [cuda, simulation, systems]
-description: "Why a GPU pointer remained in use after the last Python view closed, and how a shared registry manages device memory across Python and C."
+description: "How I kept intermediate results on the GPU while preserving Python access to every layer, and why the last Python view could disappear before C finished using a buffer."
 ---
 
 # Adding CUDA to a CPU Simulator Without Copying Every Layer Back
 
 *Accelerating a neural network simulator · Part 1 of 2*
 
-The simulator freed a GPU buffer between the call that configured an operation and the call that executed it. When the C code tried to use the buffer, the address it had saved was already invalid. The GPU had yet to start the computation.
+When I added CUDA support to a CPU simulator, I wanted engineers to be able to inspect the output of any layer from Python. I also wanted a model with hundreds of layers to run from start to finish without copying a single intermediate result back to the CPU unless someone asked to see it.
 
-The reference counter was correct. It had reached zero because Python had released the last view of the buffer. During setup, however, the C code had copied the device address into its own operation state. That copy gave C everything it needed to access the data and gave Python no indication that the data was still in use.
+On the CPU, the simulator had provided both behaviors almost for free. The native C library wrote each result into memory that Python could read directly. With CUDA, keeping that same memory up to date after every layer would mean downloading every result, even when the next GPU operation was its only consumer.
 
-I ran into this use-after-free while adding CUDA support to a neural network accelerator simulator. The native library already had GPU implementations of the operators. My job was to integrate them into a Python runtime whose memory management assumed that Python and C could read and write the same CPU buffers.
+I chose to leave intermediate results on the GPU and copy them back on demand. That decision changed what the runtime had to remember between calls. It needed to know **which copy held the latest data** and **how long the GPU allocation had to remain valid**.
 
-The failure exposed a distinction that shaped the rest of the design. **A view tells the runtime how to interpret a block of memory. Its lifetime tells us very little about when the last consumer will finish using that memory.**
+I underestimated the second problem. During setup, the C simulator saved a GPU address for an operation it would execute later. Python then released the last view of the buffer. Its reference count reached zero, the runtime freed the allocation, and C was left holding an invalid address.
 
-## What changed when data stayed on the GPU
+## Where a round trip enters the execution path
 
-In the CPU simulator, Python could inspect a layer's output by reading the same memory the C library had just written. I wanted to preserve that behavior for engineers debugging a model. During a normal run, however, hundreds of layers might execute without Python inspecting a single intermediate value.
-
-The simplest way to keep every CPU buffer current was to download each result as soon as the GPU produced it. For two consecutive layers, that policy would move the intermediate tensor twice.
+The diagram below follows two layers through the simulator. In the first version, the runtime keeps the CPU copy current after every operation. In the second, Python requests only the final result.
 
 ```text
 Copy after every operation
@@ -39,9 +37,9 @@ Keep the intermediate on the GPU
     CPU result ◄── GPU pooling
 ```
 
-Instead, I paired each CPU allocation with a GPU allocation called a *device mirror*. I deferred the download until a CPU reader requested the data. That decision made the lifetime problem unavoidable. A GPU result could remain in use across several calls, long after the Python view that produced it had gone out of scope.
+To support the second path, I paired each CPU allocation with a GPU allocation called a *device mirror*. If Python requested the convolution output for debugging, the runtime could download it at that point. Otherwise, pooling could read it directly from the mirror.
 
-The runtime now had two independent decisions to make. Could it safely release the allocation? And if a caller wanted to read it, which copy held the latest values? I used a shared registry to track both, with separate rules for ownership and synchronization.
+The challenge was to make that decision consistently across every layer, including operations that accessed the same memory through different Python objects.
 
 ## Selecting the execution path
 
