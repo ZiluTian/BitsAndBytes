@@ -9,6 +9,7 @@ and source-level code traces.
 
 | Doc | What it covers |
 |---|---|
+| [Beyond Saturation: What a Passing INT8 Test Can Hide](_posts/2026-12-29-beyond-saturation.md) | Trace a rounding error through an INT8 clamp and work backwards to generate interior, boundary and overflow tests. |
 | [Adding CUDA to a CPU Simulator Without Copying Every Layer Back](_posts/2026-12-29-cuda-simulator-backend.md) | Part 1 traces a use-after-free across Python and C and explains why a GPU buffer can still be in use when its view count reaches zero. |
 | [Speeding Up CUDA Simulation with Reusable Scratchpads and 2D Copies](_posts/2026-12-29-cuda-simulator-memory.md) | Part 2 traces allocation overhead and millions of small copies to their source, then measures the effect of each round of changes. |
 | [From ecall to mret — Tracing a RISC-V Heap Request](_posts/2026-12-29-riscv-ecall.md) | Trace a bare-metal heap query through `ecall` and `mret`, including a register restore bug that successful growth can hide. |
