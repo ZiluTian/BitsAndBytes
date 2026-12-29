@@ -390,6 +390,51 @@ On a fault, the first routine leaves the cause, saved PC and trap value in `a0` 
 
 An ordinary C caller expects some registers to change across a call. Interrupted code never agreed to that. The wrapper must preserve every register it or its callees can clobber, including the interrupted return address. We assume no nested interrupts. Leave `mepc` alone so `mret` resumes the interrupted code.
 
+### Why does timer_tick have no interrupt attribute?
+
+Look at the two instructions that bring us from the vector table to C. They look similar, but only one sets a return address in `ra`.
+
+| File | Instruction | How control returns |
+|---|---|---|
+| `vectors.S`, slot 7 | `j timer_entry` | The CPU already saved the interrupted PC in `mepc`. The jump leaves `ra` alone. |
+| `traps.S` | `call timer_tick` | The call sets `ra` to the address of the first restore instruction, `lw ra, 0(sp)`. |
+
+Follow `ra` through that second row. Before the call, the wrapper saves the interrupted program's `ra` on the stack. The call then reuses the register. When the C function executes `ret`, it jumps back to the wrapper, which reloads the original `ra`, restores the other registers, releases its 64-byte frame and executes `mret`.
+
+That's why the next file declares an ordinary `void timer_tick(void)`. It runs **during** an interrupt, but its immediate caller is an assembly routine. The same distinction applies to exceptions. If an assembly exception entry calls a C helper to inspect `mcause`, that helper can return with `ret`. Our diagnostic `exception_entry` simply loops, so it never attempts to resume the faulting instruction.
+
+#### Let the compiler write the wrapper
+
+[Clang's RISC-V interrupt attribute](https://clang.llvm.org/docs/AttributeReference.html#interrupt-risc-v) gives us another way to implement the entry routine. In `__attribute__((interrupt("machine")))`, the double parentheses enclose a compiler-specific attribute. `interrupt` selects the trap calling convention and `"machine"` selects machine-mode return. The attribute applies to the function immediately following it.
+
+Try this in the example directory. The command creates a separate experiment, leaving the eight example files untouched.
+
+**Terminal · compare the handwritten wrapper with a compiler-generated one**
+
+```sh
+make firmware.elf
+llvm-objdump -d firmware.elf | sed -n '/<timer_entry>:/,/^$/p; /<timer_tick>:/,/^$/p'
+
+cat > timer_isr.c <<'EOF_C'
+extern void timer_tick(void);
+
+__attribute__((interrupt("machine")))
+void timer_isr(void) {
+    timer_tick();
+}
+EOF_C
+
+clang --target=riscv32-unknown-elf -march=rv32im_zicsr_zifencei \
+    -mabi=ilp32 -ffreestanding -O1 -S timer_isr.c -o timer_isr.s
+cat timer_isr.s
+```
+
+The first command builds the original firmware. In its disassembly, find `ret` in `timer_tick` and `mret` in `timer_entry`. The Clang command stops after generating assembly because of `-S`. In `timer_isr.s`, look for register saves, a call to `timer_tick`, restores and a final `mret`. The exact register set depends on the compiler and the function body.
+
+To use this alternative, link `timer_isr.o` and change slot 7 to `j timer_isr`. Keep `timer_tick` ordinary in both designs. The attribute generates the entry and return code. It doesn't install a vector or enable interrupts.
+
+**What breaks if we put the attribute directly on the existing helper?** The wrapper would still push 64 bytes and call it. The helper's generated `mret` would resume the interrupted program via `mepc`, skipping the wrapper's restore instructions. Even if the helper perfectly restored its own frame, the interrupted program would resume with `sp` still 64 bytes too low.
+
 ### Make one tick mean one millisecond
 
 The [RISC-V machine timer](https://docs.riscv.org/reference/isa/priv/machine.html) gives us a free-running counter, `mtime`, and a comparison value, `mtimecmp`. Once the counter reaches or passes the comparison value, a timer interrupt becomes pending. To request another interrupt, set the comparison to a future deadline.
@@ -465,9 +510,44 @@ void report(uint32_t value) {
 }
 ```
 
+### Reading the C syntax in platform.c
+
+Start with `extern volatile uint32_t ticks;`. Reading from the name outwards, `ticks` is an unsigned 32-bit integer. `volatile` tells the compiler to perform the accesses written in the program. `extern` refers to the storage defined in `app.c`. By contrast, `static uint64_t deadline;` defines a 64-bit object visible only inside this file. Its value survives between calls.
+
+**How does an array index read a timer?** The macro `MTIME` casts a numeric address to `volatile uint32_t *`, a pointer to volatile 32-bit words. The cast itself reads nothing. `MTIME[1]` means `*(MTIME + 1)`. Adding one advances by the size of the pointed-to type, so this reads four bytes above the base. `UART` points to 8-bit bytes, so `UART[5]` is just five bytes above its base.
+
+In `read_mtime(void)`, `(void)` means the function takes no arguments. The `do ... while` loop runs at least once. It reads high, low, then high again. If the counter rolled over between reads, the high words differ and the loop retries. In `((uint64_t)hi << 32) | lo`, the cast widens `hi` **before** shifting it into the upper half. Bitwise OR fills the lower half with `lo`.
+
+The compare write reverses the split. `value >> 32` extracts the upper half and `(uint32_t)value` keeps the lower half. On this little-endian RV32 target the temporary write of `UINT32_MAX` to the low word prevents a mixed old and new value from moving the deadline earlier than both intended values.
+
+#### Decode the inline assembly
+
+Read the [GNU-style extended assembly](https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html) in `platform_init` as four colon-separated fields.
+
+**`platform.c` · the first interrupt enable, expanded for readability**
+
+```c
+__asm__ volatile(
+    "csrs mie, %0"     // instruction template
+    :                  // no C outputs
+    : "r"(1u << 7)     // one input in a general-purpose register
+    : "memory"         // compiler memory clobber
+);
+```
+
+The consecutive colons in the original leave the output field empty. `1u << 7` shifts unsigned one left seven places to form the mask 128. The compiler picks a register for that mask and substitutes its name for `%0`, the first operand. `csrs` sets the selected bits in the machine interrupt-enable register, preserving the others.
+
+The next instruction, `csrsi mstatus, 8`, encodes the mask 8 directly in the instruction to set bit 3. It needs no C operands, so both operand fields are empty. That's where the three colons in `::: "memory"` come from. The same syntax appears around `wfi`. Here `volatile` tells the compiler the assembly has side effects. The memory clobber tells it to account for memory effects across the assembly. Neither emits a hardware fence by itself.
+
+#### From a deadline to a printed number
+
 Why advance the old deadline? Imagine the first deadline is count 10,000 and the handler runs at 32,500. Three deadlines have passed. We add three to `ticks` and arm count 40,000. Scheduling from the instant we handled the interrupt would move the next deadline to 42,500. Repeating that mistake accumulates drift. The short catch-up loop avoids a 64-bit division helper on RV32. We assume the 64-bit counter won't wrap during the run.
 
 The pending signal can take time to fall after the compare write. The early return handles a repeated interrupt without inventing another millisecond. Both timer registers are 64 bits even on RV32. The read and write helpers must use the platform's safe access sequence. For example, a split read can retry if the high word changes between two reads surrounding the low word.
+
+Finally, `while (!(UART[5] & 0x20)) {}` repeatedly tests bit 5 of the serial status byte. The empty braces mean the loop just waits until the transmitter can accept another character. `UART[0] = c` then sends that byte.
+
+To see why `report` uses both `n++` and `--n`, try the number 42. The remainder `42 % 10` is 2. Adding it to `'0'` gives the character `'2'`. `digits[n++]` stores it at index 0 and then increments the index. Integer division by 10 leaves 4, so the next pass stores `'4'` at index 1. The output loop uses `digits[--n]` to decrement first, reading index 1 then 0. The display shows `42`, followed by the newline `'\n'`.
 
 ## What changes on a system with a PLL?
 
