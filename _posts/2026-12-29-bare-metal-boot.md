@@ -38,7 +38,7 @@ void main(void) {
 }
 ```
 
-The two comments name sections, groups of bytes that the linker arranges in memory. In this build `.data` carries an initial value in the download. The image reserves space for `.bss` in RAM and startup clears it.
+The two comments name sections, groups of bytes that the linker arranges in memory. In this build `.data` carries an initial value in the download. The linker reserves space for `.bss` in RAM and startup clears it.
 
 The timer handler will increment `ticks`. The main loop reads it once per iteration so the comparison and the report use the same sample. Here we assume naturally aligned, single-word accesses and one writer. `volatile` makes the compiler perform the reads. It doesn't make a multi-instruction update atomic.
 
@@ -314,6 +314,80 @@ trap_table   + 28    j timer_entry
 ```
 
 The first distance can change when the layout changes. The jump to the timer handler must always start 28 bytes from the table base in this mode. Inspect your own ELF with `objdump -d` from the target toolchain and compare the labels with the link map.
+
+## Where do the variables live?
+
+Go back to the expression `now - last >= report_every`. It mentions three variables. How many RAM reads does the comparison need once we've taken our snapshot of `ticks`? In this build, just **one**. To see why, let's put the linker map next to the compiler's instructions.
+
+Here's the application RAM from the RV32 test link, with addresses replaced by symbols. Let `D` be the first byte of `.data`. Offsets are in bytes. The drawing omits alignment gaps and isn't to scale.
+
+```text
+Lower addresses
+APP_BASE    ┌────────────────────────────────────┐
+            │ .text   reset_vector → _start      │
+            │         trap_table, main, handlers │
+D           ├────────────────────────────────────┤
+            │ .data   report_every   (4 bytes)   │
+D + 4       ├────────────────────────────────────┤ ← bss_begin
+            │ .bss    ticks          (4 bytes)   │
+D + 8       ├────────────────────────────────────┤ ← bss_end
+            │         Unused space               │
+            ├────────────────────────────────────┤ ← stack reserve begins
+            │             ↑ grows toward low RAM │
+            │         Space for deeper calls     │
+            │         and interrupt frames       │
+            ├────────────────────────────────────┤ ← sp inside main
+            │         main's frame   (32 bytes)  │
+stack_top   └────────────────────────────────────┘ ← initial sp
+Higher addresses
+```
+
+Read the diagram at a moment when `main` is running outside a call or interrupt. `stack_top` is the boundary just past the last usable byte. The first instruction of `main` subtracts 32 from `sp`, reserving a frame below that boundary. Addresses increase down the page, so the stack grows **up** in this drawing.
+
+| Name | Location in this build | How it gets its value |
+|---|---|---|
+| `report_every` | `.data`, bytes `D` through `D + 3` | The host writes `e8 03 00 00`, the little-endian encoding of 1000. |
+| `ticks` | `.bss`, bytes `D + 4` through `D + 7` | Startup clears these bytes. The timer handler updates them. |
+| `last` | Register `s3` | Initialized to zero, then updated from the reported sample. |
+| `now` | Register `s0` | Loaded from `ticks` once per loop iteration. |
+
+The timer driver in this test link is a placeholder. A C implementation could declare `period` and `deadline` as uninitialized file-scope `static uint64_t` objects. They would normally occupy another 16 bytes in `.bss`, plus any alignment padding. `start_machine_timer` would set them before enabling interrupts. The hardware counter and compare registers themselves live outside these program sections.
+
+### Follow one comparison through the registers
+
+Here's the relevant part of the optimized disassembly, with symbolic operands in place of the address calculations and unrelated instructions omitted.
+
+```asm
+    addi sp, sp, -32
+    # Save the caller's return address and saved registers.
+    li   s3, 0                  # last = 0
+loop:
+    lw   s0, [ticks]            # now = ticks
+    lw   a0, [report_every]     # the comparison's one extra load
+    sub  a1, s0, s3             # now - last
+    bltu a1, a0, wait           # unsigned difference below threshold
+    mv   a0, s0                 # first argument to report
+    call report
+    mv   s3, s0                 # last = now
+wait:
+    call wait_for_interrupt
+    j    loop
+```
+
+The bracketed names stand for base-register-plus-offset loads. Notice that the compiler moved the update of `last` past the call to `report`. The value survives because the calling convention requires `report` to preserve `s0`. The stack frame holds the caller's saved register values. The running loop keeps its current samples in registers. A different optimization level could put either local on the stack.
+
+This also explains why an interrupt wrapper must save registers. Imagine a tick arrives just after the first load. The handler changes `ticks` in RAM. On return, `s0` must still hold the earlier snapshot so the comparison and report agree.
+
+### Check the map yourself
+
+```sh
+llvm-nm -n firmware.elf
+llvm-readelf -S firmware.elf
+llvm-objdump -s -j .data firmware.elf
+llvm-objdump -d firmware.elf
+```
+
+Look for `D` beside `report_every` and `B` beside `ticks` in the symbol list. In the section headers, `.data` has type `PROGBITS` and `.bss` has type `NOBITS`. Both occupy RAM, but only the first contributes initialization bytes to this flat image. That's why the file can end at the very address where `ticks` begins. Keep that boundary in mind when we decide where to download the stub.
 
 ## From the build host to the first instruction
 
