@@ -271,7 +271,9 @@ Once the switch completes, `platform_init` sets up the reporting device at the n
 
 We now have code in several files and references to symbols like `stack_top` that none of them define. The linker script assigns addresses to the code and data and supplies those missing symbols.
 
-Here's a simplified linker script for a program that runs entirely in RAM.
+Let's follow two names through the link. We **defined** `reset_vector` in assembly and need the linker to put it at a particular address. We **used** `bss_begin` in assembly and need the linker to define it for us. Both jobs belong in a linker script, which we'll call `layout.ld`.
+
+Here's the complete script for our simplified RAM example. Read it as instructions to the linker on the build host. The CPU will only see the resulting bytes and addresses.
 
 ```text
 ENTRY(_start)
@@ -299,9 +301,91 @@ SECTIONS {
 }
 ```
 
-The first star in `*(.text.reset)` means “from any input object.” The order puts the reset jump ahead of startup code. `KEEP` preserves sections that hardware can enter even if the linker finds no ordinary call to them. The dot in `bss_begin = .` records the current address.
+### 1. Pick the entry point and describe the available memory
 
-The first assertion checks the promise we made to the loader. The second checks stack alignment at the first C call. The last reserves space for the descending stack, including the interrupt frame. It cannot detect a stack that grows beyond our estimate at runtime. We assume aligned RAM and a power-of-two `VECTOR_ALIGN` satisfying the platform's `mtvec` requirements.
+```text
+ENTRY(_start)
+MEMORY { ram (rwx) : ORIGIN = APP_BASE, LENGTH = APP_CAPACITY }
+```
+
+`ENTRY(_start)` tells the linker which symbol's address to record in the ELF header. A debugger can read that field and begin at `_start`. This line leaves the order of instructions in memory to the `SECTIONS` block. That's how our ELF entry can be `_start` even though the first instruction in the image is `j _start`.
+
+`MEMORY` introduces a list of address ranges. We give our one range the name `ram` so we can refer to it later. Read the rest of that line from left to right.
+
+| Fragment | What the linker learns |
+|---|---|
+| `(rwx)` | The region can accept readable, writable or executable sections. These attributes help the linker place sections without an explicit region. They grant no hardware permissions. |
+| `ORIGIN = APP_BASE` | The first byte available to the application has address `APP_BASE`. |
+| `LENGTH = APP_CAPACITY` | The application may use this many bytes. The last usable address is `APP_BASE + APP_CAPACITY - 1`. |
+
+Where do those capitalized names come from? Our build passes four numeric values to the linker, for example with a `--defsym=NAME=value` option for each. Two describe RAM. `VECTOR_ALIGN` is the required trap-table alignment in bytes, and `STACK_RESERVE` is the number of bytes we budget for the stack. All four are build inputs. The linker cannot discover the board's RAM size by looking at `app.c`.
+
+### 2. Read an input section and an output section separately
+
+The compiler and assembler have already grouped the contents of each object file into **input sections**. Inside `SECTIONS`, we specify how those pieces become **output sections** in the final ELF. Take one line from the middle of the script.
+
+```text
+.data   : { *(.data .data.*) } > ram
+  │         │  │      │           └─ destination memory region
+  │         │  │      └─ also accept names such as .data.report_every
+  │         │  └─ accept an input section named exactly .data
+  │         └─ search all input files
+  └─ name the resulting output section .data
+```
+
+The colon separates the output section's name from its description. The braces enclose what goes into it. The two stars have different jobs because one appears in the file position and the other in a section name. The space between `.data` and `.data.*` lists alternatives.
+
+For example, the compiler might put `report_every` in `app.o`'s `.data` or, with per-variable sections, in `.data.report_every`. Either way the linker places its four initialization bytes in the output `.data`. The trailing `> ram` assigns that output to the next suitably aligned space in our region.
+
+The `.rodata` line uses the same pattern for read-only objects such as string literals. It can be empty in a small build. Our `report_every` is writable, so its initializer of 1000 belongs in `.data` even if this particular loop never changes it.
+
+### 3. Place the reset jump and trap table in order
+
+Now read the longer `.text` rule. Its opening `.text : {` and closing `} > ram` work just like the `.data` rule. The lines in between give specific pieces of code priority over the general rule at the end.
+
+| Line inside `.text` | Effect in our program |
+|---|---|
+| `KEEP(*(.text.reset))` | Put the reset jump first. `KEEP` protects this input section when the linker discards unused sections. The loader jumps here from outside the ELF, so the linker might otherwise see no reference to it. |
+| `*(.text.start)` | Append the startup instructions containing `_start`. The ELF entry already makes this code reachable. |
+| `. = ALIGN(VECTOR_ALIGN);` | Advance the current address to a suitable boundary for `mtvec`. This can leave padding after startup. |
+| `KEEP(*(.text.vectors))` | Put the table beginning at `trap_table` at that boundary and preserve it during section garbage collection. |
+| `*(.text .text.*)` | Collect remaining code such as `main` and the handler bodies. Input sections matched above have already been placed. |
+
+The standalone dot is the linker's **location counter**. Think of it as the address where the next byte would go. Suppose startup ends with the next free byte at offset 84 from an aligned base and our example requires 64-byte alignment. `ALIGN(64)` calculates offset 128. Assigning that result back to `.` advances the counter by 44 bytes. If the offset were already 128, the assignment would leave it alone.
+
+This also explains why the [order of wildcard rules](https://sourceware.org/binutils/docs/ld/Input-Section-Wildcards.html) matters. Move `*(.text .text.*)` to the top and it can collect `.text.vectors` before the alignment rule ever runs.
+
+### 4. Give the startup loop its two addresses
+
+```text
+.bss (NOLOAD) : {
+    bss_begin = .;
+    *(.bss .bss.*) *(COMMON)
+    bss_end = .;
+} > ram
+```
+
+`.bss (NOLOAD)` accounts for runtime storage that needs no initialization bytes in our flat download. Who actually writes the zeros? The `sb zero, 0(t0)` instruction in `startup.S`.
+
+Here we **read** the location counter twice. `bss_begin = .;` records the address before the linker collects the variables. `*(.bss .bss.*)` collects ordinary zero-initialized storage, including `ticks`. `*(COMMON)` also captures tentative definitions from compilers that emit common symbols, for example when building C with `-fcommon`. Finally, `bss_end = .;` records the first address past the collected storage.
+
+Suppose `ticks` is the only object and starts at address `B`. The boundary symbols take values `B` and `B + 4`. They consume **zero additional bytes**. When startup executes `la t0, bss_begin`, it gets the address `B`. The loop clears bytes `B` through `B + 3` and stops before writing to `B + 4`. This is why the assembly still works if another file adds a hundred variables to BSS.
+
+### 5. Locate the stack and reject a bad layout
+
+`stack_top = ORIGIN(ram) + LENGTH(ram);` reads back the two values from [the memory declaration](https://sourceware.org/binutils/docs/ld/MEMORY.html). Their sum is one byte beyond the region. That's a valid initial stack pointer here because a function subtracts its frame size before storing anything. Defining the symbol alone allocates no stack space.
+
+Each `ASSERT(condition, "message")` makes the **link** fail if the condition is false. Here's what each one protects.
+
+| Condition | Failure it catches |
+|---|---|
+| `reset_vector == ORIGIN(ram)` | Something landed before our reset jump. A loader jumping to the base would execute the wrong bytes. |
+| `stack_top % 16 == 0` | The remainder after division by 16 is nonzero, so startup would enter C with a misaligned stack for our ABI. |
+| `bss_end <= stack_top - STACK_RESERVE` | The program's static storage intrudes into the space budgeted for the descending stack. |
+
+For the last check, imagine 256 bytes remain above BSS and we budget 320 bytes for the stack. The static data fits in RAM, yet the link fails because we're 64 bytes short. The check assumes BSS is the last allocated section below the stack. If you add a heap or another buffer above BSS, include it in the check. The linker also cannot predict how deeply functions will call one another at runtime.
+
+### 6. Check the jump the linker produced
 
 The linker can now resolve the jump. If the reset instruction is at address `R` and startup begins at `S`, it encodes the relative offset `S − R` in `j _start`. The linker checks that the displacement fits. The jump reads no symbol names at runtime.
 
