@@ -205,6 +205,111 @@ On the first query, initialization runs and the growth condition fails. On the n
 
 This minimal example deliberately leaves out a capacity check. A bounded service would reject a target above its heap limit before changing `current_end`. Returning the unchanged break on failure lets the wrapper detect the mismatch.
 
+## The same design in real firmware
+
+The pseudocode above mirrors a real trap handler from a bare-metal NPU firmware: an assembly entry (`exception_hdlr.S`) plus two C helpers (`exception.c`). Its dispatch is terser than the pseudocode, because the firmware refuses to do anything it cannot handle:
+
+```asm
+    csrr    a5, mcause
+    bltz    a5, _halt_riscv             /* interrupt: stop */
+    li      a6, 11
+    bne     a5, a6, _print_exception    /* not an M-mode ecall: report, then stop */
+    li      a4, SYS_brk                 /* 214 */
+    bne     a4, a7, _unhandle_ecall     /* ecall, but not brk: return -1 */
+    jal     lc_sbrk
+    sw      a0, 164(sp)                 /* result into the saved a0 slot */
+    j       _mse_exit
+```
+
+The register saves that precede this are the 192-byte trap frame from above. Each branch is one of the pseudocode's exits, with the firmware's own policy choices:
+
+| Condition | What the real handler does |
+|---|---|
+| Interrupt (top bit of `mcause`) | Stops in an `ebreak` loop. This entry does not dispatch interrupts |
+| Synchronous exception other than an M-mode `ecall` | Calls `mse_print`, then stops |
+| `ecall` with `a7` other than 214 | Stores `-1` into the saved `a0` slot and resumes after the `ecall` |
+| `ecall` with `a7` equal to 214 | Calls `lc_sbrk` and stores its return value into the saved `a0` slot |
+
+The last two rows are the write-the-result-into-the-frame step. The next section shows why that one store is load-bearing. On the way out, the handler advances `mepc` by inspecting the trapped instruction instead of blindly adding four — that rule gets its own section below.
+
+### The heap helper, verbatim
+
+```c
+extern char _end[];    /* _end is set in the linker script */
+static char *heap_ptr;
+
+char *lc_sbrk(char *heap_end)
+{
+    if (!heap_ptr)
+        heap_ptr = (char *)&_end;
+
+    if (heap_end && (heap_end > heap_ptr))
+        heap_ptr = heap_end;
+
+    return heap_ptr;
+}
+```
+
+This is `request_break` line for line: one persistent address, initialized on first use, grown only when the request is larger — and, like the pseudocode, no check against the end of RAM. Two declarations in these few lines deserve a closer look.
+
+**`_end` is declared as an array because it is an address, not a pointer.** In the linker script, `_end` is a bare assignment:
+
+```text
+_end = .;
+```
+
+`.` is the linker's location counter, so `_end` is an absolute symbol whose value is the address of the first free byte after `.bss`. No storage is allocated for the symbol, and nothing lives at that address. The C declaration has to say the same thing: `extern char _end[]` declares an array object *starting at* that address, so the symbol's value is the array's address. Using `_end` — or taking `&_end` — yields the address itself, with no memory access. The cast to `char *` just renames the pointer-to-array type `char (*)[]` as a plain `char *`. Same value, different type name.
+
+`extern char *_end;` would assert something else: that a `char *` is *stored at* that address. Every use of `_end` would then emit a load from the first heap byte — uninitialized, possibly unmapped — and the garbage (or fault) would become the start of the heap. The array form is the standard idiom for linker symbols (`_end`, `_stack`, `_etext`): declare an object, take its address.
+
+**`heap_ptr` is `char *`, not `int *`, because the heap is byte-addressed.** `brk` arguments and results are byte addresses, and `char` is the only C type guaranteed to be exactly one byte. A `char *` therefore moves and compares in bytes: `heap_ptr + 1` advances one byte, where an `int *` would advance four on a 32-bit target, and `heap_end > heap_ptr` compares addresses directly. It also implies no alignment: heap blocks can start at any offset and hold any type, so the heap cursor needs the same assumption-free view `malloc` gives with `void *`. A sized pointer type would force casts at every step and imply an alignment the heap end does not have.
+
+### The printer for everything else
+
+The report-then-stop branch is not silent. The handler loads `mcause` into `a0` and `mepc` into `a1` and calls one more C helper:
+
+```c
+void mse_print(uint_xlen_t m_cause, uint_xlen_t m_epc)
+{
+    if ((m_cause & MCAUSE_INTERRUPT_BIT_MASK) == 0) {
+        uaprint("Exception: code = %u, location = 0x%lx\n", m_cause, m_epc);
+    }
+}
+```
+
+That is the whole function. `MCAUSE_INTERRUPT_BIT_MASK` is the top bit of `mcause` — the same bit the handler already tested with `bltz`. The test inside `mse_print` is defensive: on this path the bit is always clear, but the function refuses to label an interrupt as an exception. The two print macros are build variants: `uaprint` writes to the board's UART, and emulator builds route the same message to the host console instead.
+
+When this firmware hits something unhandled — an illegal instruction, a misaligned load — the last line on the serial port is:
+
+```text
+Exception: code = 2, location = 0x8001234
+```
+
+Cause code and faulting address: two numbers, no registers, no stack trace, and then the `ebreak` stop loop. For firmware this small, that is enough to find the faulting instruction in a disassembly.
+
+### Why the helpers carry a section attribute
+
+Both C helpers are declared with a suffix the pseudocode never mentioned:
+
+```c
+char *lc_sbrk(char *heap_end) __attribute__ ((section (".text.excep")));
+void mse_print(uint_xlen_t m_cause, uint_xlen_t m_epc) __attribute__ ((section (".text.excep")));
+```
+
+`__attribute__` attaches metadata to a declaration for the compiler. The `section` attribute says: emit this function's code into a named linker section instead of the default `.text`. The assembly file does the same for itself — its first line is `.section .text.excep` — and the linker script collects the section in one piece:
+
+```text
+.text :
+{
+    *(.text.ivec)     /* trap vector       */
+    *(.text.start)    /* startup code      */
+    *(.text.excep)    /* handler + helpers */
+    ...
+}
+```
+
+The effect is layout, not behavior: the trap vector, the handler, and every C function it can reach land contiguously at the front of the code region, in an order the linker script fixes. The exception path is the one piece of firmware that has to work no matter what state the rest of the system is in. Giving it a fixed, contiguous home is cheap insurance.
+
 ## The register restore that can erase the answer
 
 The handler can call an ordinary C function to look up the break. The RISC-V calling convention makes this convenient. The first argument arrives in `a0`, and the function returns its result in that same register.
