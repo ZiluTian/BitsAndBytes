@@ -31,23 +31,23 @@ The reference model repeated this calculation at hundreds of points in a single 
 
 ## From seven launches to one
 
-The original implementation expressed scaling, rounding and range checks as individual operations. The framework typically launched about seven kernels for a Q/DQ pair. Each kernel read a tensor from GPU memory and wrote a result for the next kernel to read.
+In the GPU profile, a typical Q/DQ pair took about seven kernel launches. To understand why, I traced the operations the framework executed before fusion.
 
-The following diagram shows a simplified case in which the integer code for zero is zero. Each row represents a separate launch.
+The original implementation supported a configurable *zero point*, the integer code that represents the real value zero. It added this offset during quantization and subtracted it during dequantization. In the format I was optimizing, the offset was always zero. The general implementation still performed both operations.
 
 ```text
-Original implementation
+Original implementation                  Operation
 
-    Read input      → scale             → write temporary A
-    Read A          → add 0.5           → write temporary B
-    Read B          → take the floor    → write temporary C
-    Read C          → limit the range   → write temporary D
-    Read D          → restore the scale → write output
-
-Fused implementation
-
-    Read input → perform all five steps locally → write output
+    a = input * scale                    1. Scale the input
+    b = a + zero_point                   2. Add the offset
+    c = b + 0.5                          3. Add the rounding bias
+    d = floor(c)                         4. Round down
+    q = clamp(d, lowest, highest)        5. Limit the integer range
+    e = q - zero_point                   6. Remove the offset
+    output = e / scale                   7. Restore the original units
 ```
+
+A single line of source code can trigger several launches. For example, the original expression `input * scale + zero_point` combines steps 1 and 2 on one line. In eager execution, the framework can dispatch the multiplication and addition separately. The launch count comes from the GPU profile and can vary with the execution mode.
 
 The key observation was that each intermediate value had exactly one use. Once the next operation consumed it, the rest of the model had no need for it. That made the sequence a good candidate for **kernel fusion**, a technique that combines operations so they can share intermediate results within a single GPU kernel.
 
@@ -55,7 +55,7 @@ There were two potential benefits. The CPU would have fewer launches to submit, 
 
 ## Preserving the calculation
 
-I implemented the fused operation in Triton, a language for writing GPU kernels. Each group of parallel workers handles a small block of values. The following pseudocode shows the calculation for the same simplified case.
+I implemented the fused operation in Triton, a language for writing GPU kernels. Each group of parallel workers handles a small block of values. With the zero point fixed at zero, I could omit steps 2 and 6 and run the five remaining operations in a single launch.
 
 ```text
 for each block of input values in parallel:
