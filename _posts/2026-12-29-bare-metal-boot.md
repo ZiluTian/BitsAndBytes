@@ -44,22 +44,64 @@ The timer handler will increment `ticks`. The main loop reads it once per iterat
 
 Here `report` writes the sample to a log. `wait_for_interrupt` is a small wrapper around `wfi`, a hint that the core can idle. A wakeup alone proves nothing about elapsed time, so the loop always checks the counter again. If a tick arrives between the read and the wait, the next periodic interrupt wakes the loop. That race alone can delay a report by one tick. Slow logging can delay it further.
 
-## Who calls main?
+## The full call stack from boot to the first report
 
-Imagine compiling just `app.c`. The compiler emits a function named `main`. Which instruction calls it? Look through the source and you'll find no caller. On a hosted system, runtime startup code normally makes that call. In this freestanding build we omit the standard startup files, so **we have to write the caller**.
+Look at `app.c` again. You can see who calls `report`, but who calls `main`? And if `main` never calls the timer handler, how does `ticks` change while the loop is waiting?
 
-Why can't the host simply start the CPU at `main`? Even the first instruction of a compiled function can use the stack. The compiler also assumes that `ticks` is already zero and `report_every` already contains 1000. And the loop has no way to count time until someone arms the timer. Let's give the routine that establishes those conditions a conventional name, `_start`.
+Let's trace one run. Read the tree from top to bottom. Indentation shows who calls whom. Siblings run in sequence, so a function can return long before the next one starts.
+
+```text
+Host loads the image and starts the core
+  ↓
+Download stub        synchronize instruction fetches, jump to reset_vector
+  ↓
+reset_vector         jump to _start
+  ↓
+_start               set up the stack, clear .bss, install the trap table
+├── platform_init()
+│   ├── configure_clocks()
+│   │   └── start the PLL, wait for lock, switch the CPU clock
+│   ├── initialize_report_output()
+│   └── start_machine_timer()
+│       └── set the first deadline and enable timer interrupts
+│   ↩ returns to _start
+└── main()           repeat forever
+    ├── read ticks and compare it with last
+    ├── report(now)                 only when 1000 ticks have elapsed
+    └── wait_for_interrupt()        idle until the next wakeup
+```
+
+That's the whole path over time. A debugger's **call stack** is a snapshot of just the calls still active at one instant. The host runs separately. The two jumps above `_start` leave no stack frames, and `_start` itself sets up the stack without allocating a frame of its own.
+
+Suppose the first deadline arrives while the core is waiting. The CPU saves a resume address in a register called `mepc` and transfers control to slot 7 of the machine trap table. The jump in that slot leads to an assembly routine, `timer_entry`. Here's what is active while the handler updates the counter, with the newest context at the top.
+
+```text
+                 timer_tick()             updates ticks, sets next deadline
+                      ↑ ordinary call
+                 timer_entry              saves interrupted registers on stack
+                      ↑ hardware interrupt
+                 wait_for_interrupt()     suspended at the wakeup
+                      ↑ ordinary call
+                 main()                   its local state is still live
+                      ↑ ordinary call
+                 _start                   called main after platform_init returned
+```
+
+The hardware interrupt explains the missing call in `app.c`. When `timer_tick` returns, `timer_entry` restores the saved registers and executes `mret`, the machine-mode trap return instruction. Execution resumes at the saved PC. The wait routine can now return to the loop.
+
+Assume each deadline is serviced on time. At the first wakeup, `now - last` is 1, so the loop waits again. At the thousandth, it's 1000. The active call chain is now `_start → main → report`. The wait routine and timer handler have both returned. If the next tick arrives during logging, the interrupted function in the diagram will be `report` instead.
+
+These are logical call chains. A compiler can inline a function or keep its return address in a register. The actual bytes on the stack depend on the generated instructions. We'll inspect them after linking.
+
+## How does the CPU reach the caller of main?
+
+On a hosted system, runtime startup code normally calls `main`. In this freestanding build we omit the standard startup files, so **we have to write the caller**. Let's work backwards through the first three steps of the diagram.
+
+Why can't the host simply start the CPU at `main`? Even the first instruction of a compiled function can use the stack. The compiler also assumes that `ticks` is already zero and `report_every` already contains 1000. And the loop has no way to count time until someone arms the timer. Establishing those conditions is the job of `_start` and the routines it calls.
 
 There's still one decision to make. How does execution reach `_start`? The CPU fetches an instruction from the address in its program counter (PC). It has no way to look up a C or assembly symbol. For this example, we promise the download tool that the first instruction of the application image will always be a valid entry point. We want to keep that promise even if we later put a trap table or other code ahead of the startup routine.
 
 We reserve the first slot for a jump and name its address `reset_vector`. **We write `j _start` ourselves** in `vectors.S`. It transfers control without saving a return address. If the loader could always enter `_start` directly, we could omit this jump.
-
-```text
-Host starts the CPU at a short download stub (explained below)
-    → stub jumps to the first instruction of the application
-    → reset_vector executes j _start
-    → _start prepares the runtime and calls main
-```
 
 In this download path, `reset_vector` is our name for the firmware entry. The platform's actual reset PC can point elsewhere. The assembly below shows both ends of the jump.
 
