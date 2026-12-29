@@ -1,12 +1,12 @@
 ---
-title: "Where Do 53 Seconds Go in One Tuning Trial?"
+title: "CPU Postprocessing and File I/O Dominated a 53-Second Quantization Trial"
 date: 2026-11-01 11:00:00 +0100
 permalink: /making-the-tuner-faster/
 tags: [quantization, tuner, performance]
 description: "Follow one detector evaluation from a proposed bit width to an accuracy verdict. Only one second of a 53-second evaluation went to GPU inference."
 ---
 
-# Where Do 53 Seconds Go in One Tuning Trial?
+# CPU Postprocessing and File I/O Dominated a 53-Second Quantization Trial
 
 Suppose a tuning run takes two hours and fifteen minutes. You have a second GPU available. How much time could you save by making inference twice as fast?
 
