@@ -178,6 +178,32 @@ trap_table:
 .option pop
 ```
 
+### What does ebreak do?
+
+`ebreak` is a RISC-V **breakpoint instruction**. A programmer can put it at a point where they want to inspect the CPU's state. When the CPU executes it, normal execution stops at that instruction. Depending on the debug configuration, the CPU enters debug mode or raises a synchronous exception called a *breakpoint*. In the exception case, the processor saves the address of the `ebreak` itself in `mepc`. Simply returning with `mret` would execute the same breakpoint again.
+
+So why write it six times in a row? **Each line is a separate place where the CPU can enter the table.** The interrupt number selects an address. One `ebreak` at the first address would do nothing for a CPU that jumps directly to the third.
+
+Imagine we enabled a machine software interrupt in addition to the timer. Compare where the two events would land.
+
+```text
+                                      trap_table
+                                      ┌───────────────────────┐
+                                      │ 0  j exception_entry │
+                                      │ 1  ebreak             │
+                                      │ 2  ebreak             │
+Software interrupt ──────────────────►│ 3  ebreak             │
+                                      │ 4  ebreak             │
+                                      │ 5  ebreak             │
+                                      │ 6  ebreak             │
+Timer interrupt ─────────────────────►│ 7  j timer_entry      │
+                                      └───────────────────────┘
+```
+
+The software interrupt skips slots 1 and 2. It executes the **single** breakpoint in slot 3. In our example, with debug interception disabled, the breakpoint sends the CPU back to slot 0. That jump leads to `exception_entry`, where our firmware records the fault in registers and loops. The CPU never reaches slot 4.
+
+The timer takes a different path. It jumps straight to slot 7 and executes **zero** breakpoints. Slots 1 through 6 look consecutive in the file because the corresponding addresses are consecutive in memory. Each gets its own breakpoint so an unexpected entry at any of those addresses is caught immediately.
+
 ### What does "ax" mean?
 
 In `.section .text.reset, "ax"`, the assembler switches to a section named `.text.reset`. The two letters inside the quotes set separate flags in the ELF object file.
@@ -197,7 +223,7 @@ llvm-readelf -SW vectors.o | grep -E 'text[.](reset|vectors) +PROGBITS'
 llvm-objdump -d firmware.elf | grep -A8 '<trap_table>:'
 ```
 
-Look for `AX` in the flags column of both section headers. In the disassembly, the six `ebreak` instructions occupy six different entry points. The CPU jumps directly to the selected slot. It never needs to execute six breakpoints to reach the timer handler. We'll count those slots once startup has installed the table.
+Look for `AX` in the flags column of both section headers. In the disassembly, check that each breakpoint has its own address four bytes after the preceding instruction.
 
 ### Where does the reset jump go?
 
@@ -300,9 +326,9 @@ An interrupt can arrive while unrelated code is running. A **synchronous excepti
 | Machine software interrupt, cause 3 | `base + 12` |
 | Breakpoint exception, cause 3 | `base` |
 
-Only the timer will be enabled in our application. As a diagnostic thought experiment, suppose someone also enables software interrupts and one reaches slot 3. The CPU executes `ebreak`. Depending on debug configuration, it may enter debug mode or raise a breakpoint exception. In the second case, the CPU lands at the base and jumps to `exception_entry`. A debugger may now show a breakpoint even though an interrupt started the whole sequence.
+In the slot 3 example, there are two traps. The software interrupt first sets the interrupt flag in `mcause` and saves a resume address in `mepc`. The breakpoint then replaces that state. The interrupt flag clears, the cause number is still 3, and `mepc` now points at the breakpoint. This explains why a debugger can show a breakpoint when the original event was an interrupt.
 
-There's a cost. The second trap can overwrite the original cause and saved program counter in `mcause` and `mepc`. A jump to a shared diagnostic handler can preserve those clues before anything else traps. And if a slot has a real service routine, jump directly to it. A comment naming an interrupt doesn't define a handler.
+A jump to a shared diagnostic handler can preserve those clues before anything else traps. And if a slot has a real service routine, jump directly to it. A comment naming an interrupt doesn't define a handler.
 
 You may also see breakpoints **between** the reset jump and the trap table. Check where `mtvec` actually points before counting slots. Bytes before that base can simply be padding. The reset jump skips them.
 
