@@ -14,6 +14,54 @@ On RISC-V, 11 means the CPU executed an **environment call** (`ecall`) in machin
 
 Let's trace one possible runtime design. All addresses are illustrative. The easiest way to see how the return path works is to ask for **zero bytes of growth** first.
 
+## The whole trip at a glance
+
+Read down the diagram. The left column shows who controls each step. The indented branch is the fast path that skips the exception handler entirely.
+
+```text
+Application    p = malloc(1024)
+                  │
+Allocator      Is there a free block that fits?
+                  ├─ yes ──► split or reuse it, return p
+                  │ no
+                  ▼
+C library      Ask for more heap space
+                  │
+               Query the current end, then request
+               a new end. Each call takes this path.
+                  │
+               a0 = 0 or desired end
+               a7 = 214 (brk)
+               ecall
+                  │
+                  ▼
+CPU            mcause ← 11
+               mepc   ← address of ecall
+               PC     ← trap vector base
+                  │
+                  ▼
+Firmware       Save registers on the stack
+               Check mcause, then a7
+                  │
+                  ├─► Call heap helper with a0
+                  │   Read or advance the heap end
+                  ◄── ret with resulting end in a0
+                  │
+               Replace saved a0 with the result
+               Advance mepc by 4
+               Restore registers and execute mret
+                  │
+                  ▼
+C library      Resume just after ecall
+               Read the resulting end from a0
+                  │
+Allocator      After growth, carve out a block
+                  │
+Application    p now points to usable memory
+```
+
+There are two returns inside each trip. The helper returns **to firmware**. Firmware returns **to the interrupted library code**. Keeping those destinations separate explains why we need both `ret` and `mret`.
+
 ## Where the allocator gets memory
 
 An allocator can often satisfy a request from a free block it already manages. When it needs more space, a runtime that uses a contiguous heap can move the **program break**, the first address past the heap.
@@ -27,6 +75,38 @@ Suppose the linker places the start of the heap just after the zero-initialized 
 | `0x20002200` | Ignore a request to shrink | `0x20002400` |
 
 This distinction matters when reading a C library. A conventional `sbrk(increment)` takes a byte count and returns the **old** break on success. The raw `brk` service here takes an absolute address and returns the **resulting** break. A library wrapper can translate between them. Other bare-metal libraries call a local heap routine directly and skip the trap entirely.
+
+### Translating a size into an address
+
+Here is a simplified wrapper for a single-threaded runtime. Each `raw_brk` below executes one `ecall`. A runtime that caches the break may skip the query.
+
+```text
+grow_heap(byte_count):
+    old_end = raw_brk(0)
+    if byte_count > MAX_ADDRESS - old_end:
+        return FAILURE
+
+    target = old_end + byte_count
+    actual = raw_brk(target)
+    if actual != target:
+        return FAILURE
+
+    return old_end
+```
+
+For a growth request of 1024 bytes, the wrapper adds `0x400` to the address it got from the query.
+
+```text
+                     newly acquired bytes
+                    ┌────────────────────┐
+    existing heap   │                    │   unused RAM
+────────────────────┴────────────────────┴──────────────
+               0x20002000           0x20002400
+                 old_end               target
+                wrapper returns       service returns
+```
+
+The last byte acquired is at `0x200023ff`. This is why the two layers return different pointers. The allocator needs the start of the added space, while the service reports where the heap now ends.
 
 ## One instruction, two numbers
 
@@ -43,22 +123,87 @@ Notice that `ecall` has no operands. How does the CPU know we want memory?
 
 It doesn't. **Hardware records why control transferred. Software decides what to do.** The CPU puts 11 in `mcause` because the call came from machine mode. The handler finds 214 in `a7` because the caller put it there. That service number is a software convention. A different runtime could use the same instruction with a different numbering scheme.
 
+| Register | Who sets it on this path? | What it tells us |
+|---|---|---|
+| `a0` | Caller, then helper | Argument on entry and result on return |
+| `a7` | Caller | Which service the caller wants |
+| `mcause` | CPU | What triggered the trap |
+| `mepc` | CPU, then handler | Where the trap occurred and where to resume |
+| `mtvec` | Startup firmware | Where the CPU should enter the machine trap handler |
+| `ra` | Ordinary call instruction | Where the helper should return inside the handler |
+
+The cause also tells us where the call originated. An environment call from user mode has cause 8, from supervisor mode 9, and from machine mode 11. A handler that checks specifically for 11 assumes the caller already runs in machine mode.
+
 ## Into the handler
 
 When the CPU executes `ecall`, it records the address of the instruction itself (`0x1008`) in `mepc`, sets `mcause`, updates the trap state in `mstatus`, and transfers control to the base address configured in `mtvec`. Even in vectored mode, synchronous exceptions enter at the base.
 
-The handler saves the registers it needs to preserve in a stack frame. It checks the cause, then dispatches on the service number. Here's the relevant path in pseudocode.
+### Who saves the registers?
+
+The CPU records the trap state in special registers. Firmware still has to protect the general-purpose registers it will overwrite. For example, calling a C helper overwrites `ra`, which may still hold the library routine's own return address. Losing that address can cause a crash long after the heap request appears to succeed.
+
+In this example the trap vector branches to a common entry point. It moves the stack pointer down, stores registers in the newly reserved space, and treats those slots as a **trap frame**.
 
 ```text
-if cause is an environment call from machine mode
-    if saved.a7 == 214
-        saved.a0 = request_break(saved.a0)
-    else
-        saved.a0 = -1
-    mepc = mepc + 4
+higher addresses
+    library stack
+    ─────────────────────  sp before trap entry code
+    saved ra
+    saved temporary registers
+    saved a0               ← result goes here
+    saved a1 through a7
+    other saved state
+    ─────────────────────  sp after reserving frame
+    space for helper calls
+lower addresses
 ```
 
-Other traps need their own handling. Advancing the return address by four works here because `ecall` is a 32-bit instruction, even on a CPU that supports compressed instructions.
+### Dispatching the request
+
+The handler first distinguishes an asynchronous interrupt from a synchronous exception. For a synchronous exception, it checks the cause before interpreting any argument registers. An illegal instruction could also occur while `a7` happens to contain 214.
+
+```text
+trap_entry():
+    frame = save_registers()
+    cause = read(mcause)
+
+    if cause.interrupt:
+        dispatch_interrupt_and_return(frame)
+    else if cause.code != MACHINE_ECALL:
+        report_fault_and_halt(cause, read(mepc))
+    else:
+        if frame.a7 == BRK:
+            frame.a0 = request_break(frame.a0)
+        else:
+            frame.a0 = -1       # unsupported service here
+
+        write(mepc, read(mepc) + 4)
+        restore_registers(frame)
+        mret
+```
+
+The unsupported-service result and fault policy are choices made by this example firmware. The instruction set defines how to enter the trap. It leaves service dispatch and error reporting to software.
+
+### What the heap helper actually changes
+
+The firmware needs one persistent address. A linker symbol marks the first available byte after static storage. Taking the symbol's address gives the initial break without reading the contents of that byte.
+
+```text
+persistent current_end = UNINITIALIZED
+
+request_break(desired_end):
+    if current_end is UNINITIALIZED:
+        current_end = address_of(heap_start_symbol)
+
+    if desired_end != 0 and desired_end > current_end:
+        current_end = desired_end
+
+    return current_end
+```
+
+On the first query, initialization runs and the growth condition fails. On the next request, the larger address replaces the saved boundary. No buffer is cleared or copied. A later `free(p)` can still make a block available for reuse inside the allocator even though this helper never moves the break backward.
+
+This minimal example deliberately leaves out a capacity check. A bounded service would reject a target above its heap limit before changing `current_end`. Returning the unchanged break on failure lets the wrapper detect the mismatch.
 
 ## The register restore that can erase the answer
 
@@ -77,9 +222,22 @@ Skip the write into the frame and the restore puts zero right back into `a0`. Th
 
 A successful growth request can hide this bug. Ask for `0x20002400` and get exactly that address back. The input and output happen to match, so restoring the original argument looks correct. **A query makes a better first test of the return path.**
 
+## Why the handler adds four
+
+Suppose the helper has finished and the saved result is correct. There is still one way to get stuck.
+
+```text
+0x1008    ecall          ◄── mepc on trap entry
+0x100c    mv s1, a0      ◄── where we want to resume
+```
+
+An ordinary call records the address *after* the call in `ra`. A synchronous environment call records the address *of* the trapping instruction in `mepc`. If the handler leaves that value alone, `mret` lands on the same `ecall` and the debugger keeps visiting the handler.
+
+RISC-V code can mix 16-bit compressed instructions and 32-bit instructions. A handler that needs to skip either width can inspect the low two bits of the instruction at `mepc`. For those two widths, a low pair of `11` selects four bytes and any other pair selects two. Here we already know the instruction is `ecall`, which always occupies four bytes. We can advance directly to `0x100c`. Applying that rule to every trap would be a mistake. An interrupt, for instance, needs to resume without skipping the interrupted program's next instruction.
+
 ## Back to malloc
 
-The C helper returns to the handler with an ordinary `ret`. The handler uses `mret` to restore the machine trap state and resume at the updated `mepc`. Leaving `mepc` at `0x1008` would execute the same `ecall` again.
+The handler reloads the saved registers, releases the trap frame by moving the stack pointer back up, and executes `mret`. The CPU restores the previous privilege level and interrupt-enable state from `mstatus` and resumes at the updated `mepc`.
 
 At `0x100c`, the caller now has the current break. It can add `0x400` and issue a second call to request growth. If granted, the allocator gains the range `[0x20002000, 0x20002400)`. The returned break points just past that range. Handing it straight to the application would put the first write outside the new space.
 
