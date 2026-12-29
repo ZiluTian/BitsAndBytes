@@ -187,17 +187,17 @@ So why write it six times in a row? **Each line is a separate place where the CP
 Imagine we enabled a machine software interrupt in addition to the timer. Compare where the two events would land.
 
 ```text
-                                      trap_table
-                                      ┌───────────────────────┐
-                                      │ 0  j exception_entry │
-                                      │ 1  ebreak             │
-                                      │ 2  ebreak             │
-Software interrupt ──────────────────►│ 3  ebreak             │
-                                      │ 4  ebreak             │
-                                      │ 5  ebreak             │
-                                      │ 6  ebreak             │
-Timer interrupt ─────────────────────►│ 7  j timer_entry      │
-                                      └───────────────────────┘
+                          trap_table
+                          ┌───────────────────────┐
+                          │ 0  j exception_entry  │
+                          │ 1  ebreak             │
+                          │ 2  ebreak             │
+Software interrupt ──────►│ 3  ebreak             │
+                          │ 4  ebreak             │
+                          │ 5  ebreak             │
+                          │ 6  ebreak             │
+Timer interrupt ─────────►│ 7  j timer_entry      │
+                          └───────────────────────┘
 ```
 
 The software interrupt skips slots 1 and 2. It executes the **single** breakpoint in slot 3. In our example, with debug interception disabled, the breakpoint sends the CPU back to slot 0. That jump leads to `exception_entry`, where our firmware records the fault in registers and loops. The CPU never reaches slot 4.
