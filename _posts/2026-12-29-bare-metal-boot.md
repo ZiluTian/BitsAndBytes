@@ -178,7 +178,30 @@ trap_table:
 .option pop
 ```
 
-In `vectors.S`, `.section .text.reset, "ax"` groups the reset code into an executable section for the linker. The label `reset_vector:` defines the address of the jump, and `.global reset_vector` makes that name visible to other object files.
+### What does "ax" mean?
+
+In `.section .text.reset, "ax"`, the assembler switches to a section named `.text.reset`. The two letters inside the quotes set separate flags in the ELF object file.
+
+| Flag | Meaning | Why this section needs it |
+|---|---|---|
+| `a` | Allocatable | The reset jump needs space in memory when the program runs. Debug information, for example, can stay in the ELF file. |
+| `x` | Executable | The bytes are machine instructions the CPU can execute. |
+
+The trap table also uses `"ax"` because its entries are instructions. A table of ordinary writable variables would typically use `"aw"` instead, where `w` means writable. These flags describe the section to the toolchain. They don't configure the processor's memory protection.
+
+**Terminal · inspect the section flags and count the vector slots**
+
+```sh
+make firmware.elf
+llvm-readelf -SW vectors.o | grep -E 'text[.](reset|vectors) +PROGBITS'
+llvm-objdump -d firmware.elf | grep -A8 '<trap_table>:'
+```
+
+Look for `AX` in the flags column of both section headers. In the disassembly, the six `ebreak` instructions occupy six different entry points. The CPU jumps directly to the selected slot. It never needs to execute six breakpoints to reach the timer handler. We'll count those slots once startup has installed the table.
+
+### Where does the reset jump go?
+
+The label `reset_vector:` defines the address of the jump, and `.global reset_vector` makes that name visible to other object files.
 
 Look at the jump itself. `j _start` **refers to** `_start`, but there's no `_start:` label in this file. The assembler leaves a reference in `vectors.o` for the linker to resolve. Where does the destination come from?
 
@@ -243,9 +266,32 @@ The reset jump gets us to startup once. The timer needs a second way into our co
 
 That's why startup loaded `trap_table` into `t0` and set bit zero before writing `mtvec`. The timer interrupt has cause number 7. We assume vectored mode is supported and the linker aligns the table to the platform's required boundary. Its low two address bits are zero, leaving room for the mode. The table lives in `vectors.S` and exports its address to `startup.S`.
 
-Look back at `trap_table` in **`vectors.S`**. The first slot jumps to `exception_entry`, six breakpoint instructions follow, and the eighth instruction jumps to `timer_entry`. The assembler's `.rept 24` fills slots 8 through 31 with diagnostic jumps.
+### Why are there six ebreak instructions?
 
-Why keep six unused instructions? In [machine vectored mode](https://docs.riscv.org/reference/isa/priv/machine.html), interrupt cause 7 sends the CPU to `base + 4 × 7`. Delete one slot and the timer jump moves four bytes too early. `.option norvc` prevents compressed encodings from shrinking these instructions. `push` saves the assembler settings and `pop` restores them afterward.
+In [machine vectored mode](https://docs.riscv.org/reference/isa/priv/machine.html), the CPU calculates the destination of an interrupt as `base + 4 × cause`. Here `base` is the address of `trap_table`. The reset jump lives in a separate section and doesn't count as a slot.
+
+**`vectors.S` · offsets from `trap_table` in the linked image**
+
+```text
+Slot    Offset    Instruction
+  0       +0      j exception_entry
+  1       +4      ebreak
+  2       +8      ebreak
+  3      +12      ebreak
+  4      +16      ebreak
+  5      +20      ebreak
+  6      +24      ebreak
+  7      +28      j timer_entry         ← timer interrupt lands here
+  8      +32      j exception_entry     ← first jump from .rept 24
+```
+
+**Why six?** Slot 0 already holds the exception jump. Slots 1 through 6 occupy the 24 bytes between that jump and slot 7. Delete one `ebreak` and the timer jump moves to offset 24. The hardware still enters at offset 28, which now contains the first diagnostic jump. A normal timer tick would stop the program in `exception_entry`.
+
+**Why `ebreak`?** Each unused slot needs a deliberate response. A `nop` in slot 6 would fall through to the timer handler and make an unrelated interrupt look like a timer event. A breakpoint makes the unexpected entry visible. RISC-V leaves that choice to the programmer. This example also shows another option in slots 8 through 31, where `.rept 24` emits 24 jumps to a shared diagnostic handler.
+
+**Why `.option norvc`?** On a build with compressed instructions enabled, a jump or breakpoint could shrink to two bytes. Disabling compression here keeps each entry four bytes wide. `.option push` saves the previous assembler settings and `.option pop` restores them afterward.
+
+### What if the CPU lands on a breakpoint?
 
 An interrupt can arrive while unrelated code is running. A **synchronous exception** arises from the instruction being executed. The distinction changes where the CPU goes, even when the numeric cause is identical.
 
