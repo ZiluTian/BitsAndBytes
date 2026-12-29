@@ -3,18 +3,74 @@ title: "Fusing Q/DQ Kernels Cut Validation Time by 53% Without Changing Outputs"
 date: 2026-11-01 10:00:00 +0100
 permalink: /qdq-fusion-and-codesign/
 tags: [quantization, triton, compiler]
-description: "Combining roughly seven GPU launches per Q/DQ pair into one Triton kernel cut a validation pass from 2.42 seconds to 1.13 seconds. See how the fused kernel preserves the rounding rule."
+description: "I profiled a quantized model, found thousands of tiny GPU launches, and tested whether fusing them could speed up the entire tuning run without changing its decisions."
 ---
 
 # Fusing Q/DQ Kernels Cut Validation Time by 53% Without Changing Outputs
 
-Of the 3,083 GPU compute kernels launched in one forward pass, roughly **2,600** handled quantization and dequantization (Q/DQ). A single Q/DQ pair took about seven launches. Each step read the previous step’s result from GPU memory and wrote another intermediate tensor.
+I wanted to shorten a mixed-precision tuning run that took **285.7 seconds**. The [tuner]({{ site.baseurl }}/making-the-tuner-faster/) kept changing which layers used eight bits, then running the same validation set to see how much accuracy each change cost. A single pass took 2.42 seconds. Every fraction of a second I could save there would pay off repeatedly.
 
-I fused those steps into one Triton kernel per pair. The kernel loads each value once, computes the intermediate values locally, and writes the final value back. A full validation pass fell from **2.42 seconds to 1.13 seconds**, a **53% reduction**. I checked the fused outputs against the original tensors with `torch.equal` and found no differences in the tested cases.
+I had one constraint. The tuner uses small differences in accuracy to decide which changes to keep. If my optimization changed the values reaching the next layer, I could end up measuring the accuracy of a different model.
 
-## One activation at a glance
+## I started with one forward pass
 
-The [mixed-precision tuner]({{ site.baseurl }}/making-the-tuner-faster/) runs a reference model over and over to test possible bit widths. The model simulates the values an accelerator can represent while letting the next operator consume floating-point tensors.
+I needed to find out where the GPU spent its time and whether the CPU could keep it supplied with work. I recorded the GPU events for one forward pass and grouped them by operation.
+
+| What ran | Count |
+|---|---:|
+| Compute kernels | 3,083 |
+| Of those, Q/DQ elementwise kernels | ~2,600 |
+| Device copies from the evaluation clone and copy path | 736 |
+| Other copies and memory fills | ~347 |
+| Total device events | 4,166 |
+
+Two numbers stood out. I saw roughly **26 ms of CPU dispatch and launch activity** alongside **11.2 ms of GPU work**. Those intervals can overlap. What caught my attention was how much work the CPU did to issue such a short burst of GPU computation.
+
+Then I looked at the kernel names. Roughly **84% of the compute launches** came from quantization and dequantization (Q/DQ). The reference model uses these operations to simulate the precision of the target hardware. They appeared hundreds of times per forward pass.
+
+Launch count alone couldn't tell me how much time I'd save. It did give me a specific experiment. Could I give the GPU the same arithmetic in fewer pieces?
+
+## Why did one Q/DQ pair take seven launches?
+
+The eager implementation took about seven launches per Q/DQ pair. Each intermediate tensor was written by one kernel and read by the next. I followed one value through a simplified case with a zero point of zero.
+
+```text
+Separate operations
+    read x → scale → write temporary
+    read temporary → add → write temporary
+    read temporary → floor → write temporary
+    read temporary → clamp → write temporary
+    read temporary → rescale → write y
+
+Fused operation
+    read x → scale → add → floor → clamp → rescale → write y
+```
+
+The next layer only consumed the final result. That gave me two costs I could remove together. The CPU could issue one launch per pair, and the GPU could carry the intermediate values through the calculation without writing a temporary tensor after every step.
+
+## Testing one launch per pair
+
+I wrote a Triton kernel that processes a tile of the tensor at a time. Here is the same zero-point-zero case in pseudocode.
+
+```text
+for each tile in parallel:
+    index = tile_start + lane_offsets
+    valid = index < number_of_elements
+    x = load(input, index, mask=valid)
+
+    scaled = x * scale
+    code = floor(scaled + 0.5)
+    code = clamp(code, lowest_code, highest_code)
+    y = code / scale
+
+    store(output, index, y, mask=valid)
+```
+
+The mask protects the last partial tile. I limited the first version to contiguous float32 CUDA tensors and quantizers that matched this formula. I left codebook quantizers, unsupported inputs and installations without Triton on the existing path. A switch let me run the same model with fusion enabled or disabled.
+
+## Checking that fusion preserved the rounding rule
+
+It would have been easy to replace the addition and floor with a single call to a rounding function. I needed to preserve the reference rule, even when two codes were equally close. Here's a small input that exposes the difference.
 
 ```text
 Previous layer      x = 0.625
@@ -31,63 +87,7 @@ Dequantize (DQ)     Divide by 4          → 0.75
 Next layer          y = 0.75
 ```
 
-Why immediately undo the scaling? Dividing by four restores the units. It can't recover the fraction lost when we chose the integer code. The next layer now sees the effect of quantization.
-
-This example uses a zero point of zero and a scale of four codes per unit. The input `0.625` lands exactly halfway between codes 2 and 3. If the fused kernel replaced the add and floor steps with nearest-even rounding, it would pick code 2 and pass **0.5** to the next layer. Keeping both steps inside the same kernel saves a launch while preserving **0.75**.
-
-## How expensive can a few arithmetic operations be?
-
-In an eager implementation, each line can launch a separate GPU kernel over the entire tensor. Follow one element through those launches.
-
-```text
-Separate operations
-    read x → scale → write temporary
-    read temporary → add → write temporary
-    read temporary → floor → write temporary
-    read temporary → clamp → write temporary
-    read temporary → rescale → write y
-
-Fused operation
-    read x → scale → add → floor → clamp → rescale → write y
-```
-
-The diagram omits zero-point adjustments. The full eager path took about seven launches per pair. On a small tensor, the CPU can spend longer preparing the next launch than the GPU spends doing the arithmetic.
-
-I counted events in one forward pass of a small reference model.
-
-| What ran | Count |
-|---|---:|
-| Compute kernels | 3,083 |
-| Of those, Q/DQ elementwise kernels | ~2,600 |
-| Device copies from the evaluation clone and copy path | 736 |
-| Other copies and memory fills | ~347 |
-| Total device events | 4,166 |
-
-About **84% of the compute launches** came from Q/DQ. That fraction counts launches. It doesn't tell us how much time the convolutions took. The timing clue was about 26 ms of CPU dispatch and launch activity alongside 11.2 ms of device work. Those intervals can overlap, so adding them would overstate elapsed time.
-
-## What goes inside the fused kernel?
-
-A Triton kernel can load a tile of values, compute the intermediate results locally, and store the final tile. Here's pseudocode for the zero-point-zero case above.
-
-```text
-for each tile in parallel:
-    index = tile_start + lane_offsets
-    valid = index < number_of_elements
-    x = load(input, index, mask=valid)
-
-    scaled = x * scale
-    code = floor(scaled + 0.5)
-    code = clamp(code, lowest_code, highest_code)
-    y = code / scale
-
-    store(output, index, y, mask=valid)
-```
-
-The mask handles the last tile. For example, 1,000 elements split into tiles of 256 leave 232 valid positions in the fourth tile. The remaining 24 lanes must avoid reading or writing beyond the tensor.
-
-### The half-step test
-
-The reference uses `floor(scaled + 0.5)`. A nearest-even rounding function makes a different choice at some ties. Try both signs before looking at a validation score.
+With nearest-even rounding, 2.5 becomes 2. The next layer receives **0.5** instead of **0.75**. That discrepancy survives dequantization. Testing a few other half steps shows why one passing example tells us very little.
 
 | Input | Scaled | Reference code | Nearest-even code |
 |---:|---:|---:|---:|
@@ -96,24 +96,24 @@ The reference uses `floor(scaled + 0.5)`. A nearest-even rounding function makes
 | −0.375 | −1.5 | −1 | −2 |
 | −0.625 | −2.5 | −2 | −2 |
 
-Testing only the second and fourth rows would miss the bug. I also want cases just to either side of a tie and at both ends of the code range. For example, `32.0 × 4` gives 128. Clamping to 127 makes the largest representable output **31.75**.
+I kept the operation order and float32 arithmetic intact. I compared the two paths with `torch.equal` across tensor shapes and quantizer configurations, then checked validation loss, accuracy and the final tuned model. The tested outputs matched.
 
-The scales here are powers of two. Scaling a float32 value by a power of two is exact when the result stays in the normal representable range. That still leaves the addition, the rounding rule and the order of operations to check. I kept the arithmetic in float32 and compared outputs directly.
+## Did removing launches save time?
 
-### When should we use the original path?
+I ran the original implementation, enabled fusion, then ran the original again. I used a fresh process each time on the same host. Repeating the baseline gave me a check on whether the machine's load had changed during the experiment.
 
-```text
-if fusion_enabled and Triton_available
-    and input_is_contiguous_float32_on_CUDA
-    and quantizer_matches_supported_formula:
-        run_fused_kernel()
-else:
-        run_reference_operations()
-```
+| Measurement | Original | Fused | Time saved |
+|---|---:|---:|---:|
+| One validation pass | 2.42 s | 1.13 s | 1.29 s (53%) |
+| Complete tuning run | 285.7 s | 208.4 s | 77.3 s (27%) |
 
-A quantizer that looks up a value in a 4-bit codebook can have uneven distances between neighboring values. Multiplying by a single scale can't reproduce that mapping. Keeping the original implementation available also gives us a reference for every comparison.
+Fusion reduced both launch overhead and intermediate memory traffic. The timing measures their combined effect. The smaller percentage for the whole run raised the next question. Which parts of tuning were still making the CPU or GPU wait?
 
-## How can reading one number stall calibration?
+## I followed the waits outside the fused kernel
+
+I looked for places where the CPU needed a GPU result before it could issue more work. Two of them involved reading only a few bytes.
+
+### Calibration read every batch too early
 
 During calibration, each quantizer tracks the smallest and largest values it has observed. The CPU used to request those numbers after every batch. A scalar is only a few bytes, but the CPU has to wait for the GPU to finish producing it.
 
@@ -134,7 +134,7 @@ Keeping the range on the device
 
 With roughly 1,500 quantizers, the profile showed around 79,000 synchronization events in one calibration pass. After the change, the measured accumulation pass had no device-to-host reads and took **2.8 seconds instead of 9.8**. The consumer still needs the final range. We moved that dependency to the point where the value is actually used.
 
-## Why would ReLU6 need a trip to the GPU?
+### ReLU6 rebuilt the same limit on every call
 
 ReLU6 clips a value to the interval from zero to six. Six is constant, but the integer code that represents it depends on the activation format. At four codes per unit the upper bound is 24. At eight it becomes 48.
 
@@ -153,7 +153,7 @@ The word **snapshot** matters. A tuner can change the scale in place. A cache ke
 
 Pinned device-to-host transfers fell from 5,690 to 318 per pass in this experiment. Keeping scale and zero point as host scalars also helped export. At the quantizer boundary, scalar inputs still needed conversion to tensors so that downstream integer operations received the type they expected.
 
-## Where did the other 736 copies come from?
+### I accounted for the 736 copies in the original profile
 
 The training code used a straight-through estimator to propagate gradients through rounding. Its forward path cloned the input and copied the quantized result into the clone. In evaluation we already had a fresh tensor containing the desired values.
 
@@ -168,20 +168,17 @@ The event count dropped from 4,166 to 3,430. The difference is exactly **736**. 
 
 Two other changes came from asking who would use a result next. A dictionary retained about 204 cloned layer outputs per forward with no reader. I removed those writes. Batch normalization had the opposite pattern. Every evaluation reused the same running statistics and parameters, so I cached the derived coefficients while that state stayed fixed.
 
-## Did one faster forward make tuning faster?
+## How I decided which changes to keep
 
-I ran the original implementation, the modified version, and the original again on the same host, starting a fresh process each time. These measurements cover separate experiments. Each row has its own baseline.
+I measured each change against its own baseline. That distinction matters because the same validation pass can benefit from several optimizations, and removing one bottleneck changes how much the next one costs.
 
-| Change | Measurement | Result |
-|---|---|---:|
-| Fuse Q/DQ | Validation pass | 2.42 s → 1.13 s |
-| Fuse Q/DQ | Full tuning run | 285.7 s → 208.4 s |
-| Keep calibration ranges on device | Calibration pass | 9.8 s → 2.8 s |
-| Remove unused buffers and reuse BatchNorm coefficients | Validation pass | ~25% less time |
-| Return the evaluation tensor directly | Validation pass | 16.5% less time |
+| Experiment | What I checked | Measured change |
+|---|---|---|
+| Keep calibration ranges on the GPU | Device-to-host reads during accumulation | Calibration fell from 9.8 s to 2.8 s |
+| Cache the ReLU6 limit | Pinned device-to-host transfers | 5,690 to 318 per pass |
+| Reuse BatchNorm coefficients and drop unused buffers | Validation time | About 25% less time |
+| Return the evaluation tensor directly | Device copies | 736 fewer copies, 17.6% less forward time |
 
-Fusion more than doubled validation throughput in this test. The full run took about 27% less time because calibration, search decisions and other work still had to run. The detector in the companion post has a different timing breakdown.
+One question helped me decide what to optimize. **Who needs this result next?** For Q/DQ, the next operation needed the intermediate value immediately, so I kept it inside the kernel. For calibration, the host needed the range only after the last batch, so I deferred the read. For the saved layer outputs, I couldn't find a reader at all.
 
-For correctness, I compared tensors across shapes and quantizer configurations with `torch.equal`, checked validation loss and accuracy, and compared the final tuned model. The measured runs agreed. Fusion remained opt-in.
-
-When a future implementation disagrees, I'd start with the four half-step inputs above. A single value like `0.625` can tell you which rounding rule changed before you have to debug a whole detector.
+I kept fusion opt-in for the formats I had verified. The number I used to judge that change was the time to reach the same tuned model. On this workload, that was **77.3 seconds sooner**.
