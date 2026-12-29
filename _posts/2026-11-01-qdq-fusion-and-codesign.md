@@ -3,14 +3,14 @@ title: "Fusing Q/DQ Kernels Cut Validation Time by 53% Without Changing Outputs"
 date: 2026-11-01 10:00:00 +0100
 permalink: /qdq-fusion-and-codesign/
 tags: [quantization, triton, compiler]
-description: "Trace one activation through quantization and dequantization, then follow the GPU launches, scalar reads and copies behind a single forward pass."
+description: "Combining roughly seven GPU launches per Q/DQ pair into one Triton kernel cut a validation pass from 2.42 seconds to 1.13 seconds. See how the fused kernel preserves the rounding rule."
 ---
 
 # Fusing Q/DQ Kernels Cut Validation Time by 53% Without Changing Outputs
 
-What should happen to `0.625` when the only values a layer can represent nearby are `0.5` and `0.75`?
+Of the 3,083 GPU compute kernels launched in one forward pass, roughly **2,600** handled quantization and dequantization (Q/DQ). A single Q/DQ pair took about seven launches. Each step read the previous step’s result from GPU memory and wrote another intermediate tensor.
 
-Both are equally close. The reference formula gives **0.75**. Substituting a nearest-even rounding function gives **0.5** for that same example. It's a small test case for a problem that comes up whenever we try to run a quantized model faster. Which details of the calculation are we allowed to change?
+I fused those steps into one Triton kernel per pair. The kernel loads each value once, computes the intermediate values locally, and writes the final value back. A full validation pass fell from **2.42 seconds to 1.13 seconds**, a **53% reduction**. I checked the fused outputs against the original tensors with `torch.equal` and found no differences in the tested cases.
 
 ## One activation at a glance
 
@@ -33,7 +33,7 @@ Next layer          y = 0.75
 
 Why immediately undo the scaling? Dividing by four restores the units. It can't recover the fraction lost when we chose the integer code. The next layer now sees the effect of quantization.
 
-This example uses a zero point of zero and a scale of four codes per unit. One step between codes represents 0.25. A compiler targeting an accelerator needs to preserve that interpretation of the codes. The GPU implementation below speeds up the reference calculation we use to evaluate it.
+This example uses a zero point of zero and a scale of four codes per unit. The input `0.625` lands exactly halfway between codes 2 and 3. If the fused kernel replaced the add and floor steps with nearest-even rounding, it would pick code 2 and pass **0.5** to the next layer. Keeping both steps inside the same kernel saves a launch while preserving **0.75**.
 
 ## How expensive can a few arithmetic operations be?
 
