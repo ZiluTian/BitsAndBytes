@@ -1,12 +1,12 @@
 ---
-title: "Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins"
+title: "From 0.625 to 0.75 — Inside a Fused Q/DQ Kernel"
 date: 2026-11-01 10:00:00 +0100
 permalink: /qdq-fusion-and-codesign/
 tags: [quantization, triton, compiler]
 description: "Trace one activation through quantization and dequantization, then follow the GPU launches, scalar reads and copies behind a single forward pass."
 ---
 
-# Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins
+# From 0.625 to 0.75 — Inside a Fused Q/DQ Kernel
 
 What should happen to `0.625` when the only values a layer can represent nearby are `0.5` and `0.75`?
 
