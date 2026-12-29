@@ -12,12 +12,42 @@ What has to work before a bare-metal C program can count one second? Let's write
 
 We'll work backwards from the C loop to the first instruction it depends on, then follow the bytes forward through the build and download. We'll use a single RV32 core in machine mode, with executable RAM, a fixed-frequency machine timer and a programmable CPU clock. The host can choose where the core starts fetching instructions. These are assumptions about our example system. RISC-V leaves the boot location and much of the clock hardware to the platform.
 
-The C and assembly excerpts show the interfaces between files. Driver operations and build steps use pseudocode. All addresses are symbolic.
+We'll run the program on [QEMU's virtual RISC-V machine](https://www.qemu.org/docs/master/system/riscv/virt.html). All numeric addresses in the runnable files belong to this emulator example. The diagrams use symbolic addresses. The optional PLL discussion describes a physical system separately.
+
+## Run the example
+
+[Download all eight source files]({{ '/assets/rv32.zip' | relative_url }}) or copy each block marked **complete file** into one directory. Keep the capital `.S` extensions. The Makefile uses `>` as the recipe prefix so copying it from a browser works without tab characters. The remaining blocks are illustrations, terminal commands or explicitly labeled pseudocode.
+
+**Terminal · Ubuntu 24.04, starting in an empty working directory**
+
+```sh
+sudo apt-get update
+sudo apt-get install -y clang lld llvm make python3 qemu-system-misc curl unzip
+curl -fsSLO https://zilutian.github.io/BitsAndBytes/assets/rv32.zip
+unzip rv32.zip
+cd rv32
+make
+make run
+```
+
+If you copied the files by hand, run the last two commands in their directory. Expect a line about once a second, typically `1000`, `2000`, `3000`. A delayed handler can make a sample slightly larger. Press **Ctrl+A**, then **X** to exit QEMU. Run the inspection commands later in the article from this same directory.
+
+| File | Role |
+|---|---|
+| `app.c` | Read the counter and decide when to print. |
+| `vectors.S` | Provide the reset jump and interrupt slots. |
+| `startup.S` | Initialize RAM and the stack, install the table and call C. |
+| `traps.S` | Save registers, call the C timer handler and return from the trap. |
+| `platform.c` | Access the virtual timer and serial port. |
+| `layout.ld` | Assign addresses to code, data and stack boundaries. |
+| `Makefile` | Compile, link and extract a flat binary. |
+| `boot.py` | Generate the jump stub, load both binaries and start QEMU. |
 
 ## Start with the application
 
+**`app.c` · complete file**
+
 ```c
-// app.c
 #include <stdint.h>
 extern void report(uint32_t value);
 extern void wait_for_interrupt(void);
@@ -119,22 +149,33 @@ There's still one decision to make. How does execution reach `_start`? The CPU f
 
 We reserve the first slot for a jump and name its address `reset_vector`. **We write `j _start` ourselves** in `vectors.S`. It transfers control without saving a return address. If the loader could always enter `_start` directly, we could omit this jump.
 
-In this download path, `reset_vector` is our name for the firmware entry. The platform's actual reset PC can point elsewhere. The assembly below shows both ends of the jump.
+In this download path, `reset_vector` is our name for the firmware entry. The platform's actual reset PC can point elsewhere. The first four lines below define the reset jump. The rest of the file defines a second entry path for traps. We'll follow slot 7 after we see how startup installs this table.
+
+**`vectors.S` · complete file**
 
 ```asm
-# vectors.S
 .section .text.reset, "ax"
 .global reset_vector
 reset_vector:
     j _start
 
-# startup.S
-.section .text.start, "ax"
-.global _start
-_start:
-    csrci mstatus, 8       # clear MIE, the global interrupt enable
-    csrw  mie, zero        # mask individual machine interrupts
-    la    sp, stack_top    # load an address, then continue below
+.section .text.vectors, "ax"
+.global trap_table
+.option push
+.option norvc
+trap_table:
+    j exception_entry       # base, also used by synchronous traps
+    ebreak                  # slot 1
+    ebreak                  # slot 2
+    ebreak                  # slot 3
+    ebreak                  # slot 4
+    ebreak                  # slot 5
+    ebreak                  # slot 6
+    j timer_entry           # slot 7
+    .rept 24
+    j exception_entry
+    .endr
+.option pop
 ```
 
 `.section` groups bytes for the linker. `.global` makes a symbol visible across object files. Here startup defines and exports `_start`. The reference in vectors can remain undefined until link time. Writing `.global _start` there too is optional. You can see the difference with `nm` — look for `U` in the referring object and `T` in the object defining the code.
@@ -143,10 +184,17 @@ _start:
 
 The stack is scratch space for function calls, saved registers and local variables. Our stack grows down from the top of RAM. The instruction `la sp, stack_top` loads that starting address into the stack pointer. We'll give `stack_top` a value in the linker script. For clarity we use an integer-only build with no thread-local storage, small-data addressing or linker relaxation. A build that relies on a global pointer must initialize it before code uses it.
 
-Here's the rest of `_start`. The two calls go to C functions. Watch where the first call occurs relative to the clearing loop.
+Here is the destination of `j _start`. The two calls go to C functions. Watch where the first call occurs relative to the clearing loop.
+
+**`startup.S` · complete file**
 
 ```asm
-    # startup.S, continued
+.section .text.start, "ax"
+.global _start
+_start:
+    csrci mstatus, 8       # clear MIE, the global interrupt enable
+    csrw  mie, zero        # mask individual machine interrupts
+    la    sp, stack_top
     la    t0, bss_begin
     la    t1, bss_end
 1:  bgeu  t0, t1, 2f
@@ -163,16 +211,7 @@ Here's the rest of `_start`. The two calls go to C functions. Watch where the fi
 
 `1b` means the nearest label 1 going backwards. `2f` means the next label 2 going forwards. The loop stores zero in each byte of the half-open range `[bss_begin, bss_end)`. It also handles an empty range. We assume the early instructions and RAM accesses are valid. Masking interrupts cannot prevent a synchronous fault before we install the trap table.
 
-The platform initialization routine has three jobs, in this order.
-
-```python
-def platform_init():
-    configure_clocks()
-    initialize_report_output()
-    start_machine_timer()
-```
-
-The last step enables interrupts. A handler may therefore run before the first instruction of `main`. By then both globals must already be usable.
+In the emulator the serial port and timebase are ready at boot. `platform_init` in `platform.c` sets the first timer deadline and enables interrupts. A handler may run before the first instruction of `main`, so both globals must already be usable.
 
 The linker defines the two BSS boundaries around `ticks`. Here the host loads `report_every` directly into RAM. A design with initial values stored in ROM would need a copy step before calling C. A warm restart is a useful test here. If RAM retains the previous count, skipping that loop can make the first report arrive immediately.
 
@@ -182,23 +221,7 @@ The reset jump gets us to startup once. The timer needs a second way into our co
 
 That's why startup loaded `trap_table` into `t0` and set bit zero before writing `mtvec`. The timer interrupt has cause number 7. We assume vectored mode is supported and the linker aligns the table to the platform's required boundary. Its low two address bits are zero, leaving room for the mode. The table lives in `vectors.S` and exports its address to `startup.S`.
 
-```asm
-.section .text.vectors, "ax"
-.global trap_table
-.option push
-.option norvc
-trap_table:
-    j exception_entry       # base, also used by synchronous traps
-    ebreak                  # slot 1
-    ebreak                  # slot 2
-    ebreak                  # slot 3
-    ebreak                  # slot 4
-    ebreak                  # slot 5
-    ebreak                  # slot 6
-    j timer_entry           # slot 7
-    # Further slots omitted
-.option pop
-```
+Look back at `trap_table` in **`vectors.S`**. The first slot jumps to `exception_entry`, six breakpoint instructions follow, and the eighth instruction jumps to `timer_entry`. The assembler's `.rept 24` fills slots 8 through 31 with diagnostic jumps.
 
 Why keep six unused instructions? In [machine vectored mode](https://docs.riscv.org/reference/isa/priv/machine.html), interrupt cause 7 sends the CPU to `base + 4 × 7`. Delete one slot and the timer jump moves four bytes too early. `.option norvc` prevents compressed encodings from shrinking these instructions. `push` saves the assembler settings and `pop` restores them afterward.
 
@@ -219,16 +242,57 @@ You may also see breakpoints **between** the reset jump and the trap table. Chec
 
 Slot 7 contains a jump, so we still need a destination. In `traps.S` we export `timer_entry` and `exception_entry` with `.global`. Their bodies have different return rules.
 
-```python
+**`traps.S` · complete file**
+
+```asm
+.section .text.traps, "ax"
+.global exception_entry, timer_entry
 exception_entry:
-    capture_fault_and_halt(mcause, mepc, mtval)
+    csrr a0, mcause
+    csrr a1, mepc
+    csrr a2, mtval
+1:  j 1b
 
 timer_entry:
-    save_interrupted_registers_on_aligned_stack()
-    call timer_tick()
-    restore_interrupted_registers()
-    mret()
+    addi sp, sp, -64
+    sw ra, 0(sp)
+    sw t0, 4(sp)
+    sw t1, 8(sp)
+    sw t2, 12(sp)
+    sw t3, 16(sp)
+    sw t4, 20(sp)
+    sw t5, 24(sp)
+    sw t6, 28(sp)
+    sw a0, 32(sp)
+    sw a1, 36(sp)
+    sw a2, 40(sp)
+    sw a3, 44(sp)
+    sw a4, 48(sp)
+    sw a5, 52(sp)
+    sw a6, 56(sp)
+    sw a7, 60(sp)
+    call timer_tick
+    lw ra, 0(sp)
+    lw t0, 4(sp)
+    lw t1, 8(sp)
+    lw t2, 12(sp)
+    lw t3, 16(sp)
+    lw t4, 20(sp)
+    lw t5, 24(sp)
+    lw t6, 28(sp)
+    lw a0, 32(sp)
+    lw a1, 36(sp)
+    lw a2, 40(sp)
+    lw a3, 44(sp)
+    lw a4, 48(sp)
+    lw a5, 52(sp)
+    lw a6, 56(sp)
+    lw a7, 60(sp)
+    addi sp, sp, 64
+    mret
 ```
+
+On a fault, the first routine leaves the cause, saved PC and trap value in `a0` through `a2` for a debugger and stops in a loop. For timer interrupts, the second routine reserves 64 bytes for sixteen 32-bit caller-saved registers. The C compiler preserves the callee-saved registers it uses. This assumes the integer ABI used by our Makefile.
 
 An ordinary C caller expects some registers to change across a call. Interrupted code never agreed to that. The wrapper must preserve every register it or its callees can clobber, including the interrupted return address. We assume no nested interrupts. Leave `mepc` alone so `mret` resumes the interrupted code.
 
@@ -236,39 +300,88 @@ An ordinary C caller expects some registers to change across a call. Interrupted
 
 The [RISC-V machine timer](https://docs.riscv.org/reference/isa/priv/machine.html) gives us a free-running counter, `mtime`, and a comparison value, `mtimecmp`. Once the counter reaches or passes the comparison value, a timer interrupt becomes pending. To request another interrupt, set the comparison to a future deadline.
 
-Suppose the platform reports a constant timer frequency of 2 MHz. That's 2,000 counts per millisecond. We'll store the next deadline in a 64-bit variable shared by the setup routine and handler. The example assumes the counter won't wrap during the run.
+The emulator's timebase runs at 10 MHz, giving 10,000 counts per millisecond. Follow `platform_init` first, then `timer_tick`. Bit 7 of `mie` enables the timer source and bit 3 of `mstatus` enables machine interrupts globally. The serial driver at the end prints the decimal value followed by a newline.
 
-```python
-def start_machine_timer():
-    global period, deadline
-    hz = platform_timebase_hz()
-    require(hz >= 1000 and hz % 1000 == 0)
-    period = hz // 1000
-    deadline = read_mtime() + period
-    write_mtimecmp(deadline)
-    enable_bit(mie, MTIE)       # allow the machine timer source
-    enable_bit(mstatus, MIE)    # allow machine interrupts globally
+**`platform.c` · complete file**
 
-def timer_tick():
-    global deadline, ticks
-    now = read_mtime()
-    if now < deadline:
-        return                  # old pending signal still visible
-    elapsed = 1 + (now - deadline) // period
-    deadline += elapsed * period
-    write_mtimecmp(deadline)
-    ticks = (ticks + elapsed) % (2 ** 32)
+```c
+#include <stdint.h>
+
+extern volatile uint32_t ticks;
+
+// QEMU virt, one RV32 hart. The timebase is 10 MHz.
+#define MTIME    ((volatile uint32_t *)0x0200bff8u)
+#define CMP      ((volatile uint32_t *)0x02004000u)
+#define UART     ((volatile uint8_t *)0x10000000u)
+#define PERIOD   (10000000u / 1000u)
+static uint64_t deadline;
+
+static uint64_t read_mtime(void) {
+    uint32_t hi, lo;
+    do {
+        hi = MTIME[1];
+        lo = MTIME[0];
+    } while (hi != MTIME[1]);
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void write_mtimecmp(uint64_t value) {
+    CMP[0] = UINT32_MAX;
+    CMP[1] = value >> 32;
+    CMP[0] = (uint32_t)value;
+}
+
+void platform_init(void) {
+    deadline = read_mtime() + PERIOD;
+    write_mtimecmp(deadline);
+    __asm__ volatile("csrs mie, %0" :: "r"(1u << 7) : "memory");
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+}
+
+void timer_tick(void) {
+    uint64_t now = read_mtime();
+    if (now < deadline) return;
+    uint32_t elapsed = 0;
+    do {
+        deadline += PERIOD;
+        ++elapsed;
+    } while (deadline <= now);
+    write_mtimecmp(deadline);
+    ticks += elapsed;
+}
+
+void wait_for_interrupt(void) {
+    __asm__ volatile("wfi" ::: "memory");
+}
+
+static void emit(char c) {
+    while (!(UART[5] & 0x20)) {}
+    UART[0] = c;
+}
+
+void report(uint32_t value) {
+    char digits[10];
+    unsigned n = 0;
+    do {
+        digits[n++] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    while (n) emit(digits[--n]);
+    emit('\n');
+}
 ```
 
-Why advance the old deadline? Imagine the first deadline is count 2,000 and the handler runs at 6,500. Three deadlines have passed. We add three to `ticks` and arm count 8,000. Scheduling from the instant we handled the interrupt would move the next deadline to 8,500. Repeating that mistake accumulates drift.
+Why advance the old deadline? Imagine the first deadline is count 10,000 and the handler runs at 32,500. Three deadlines have passed. We add three to `ticks` and arm count 40,000. Scheduling from the instant we handled the interrupt would move the next deadline to 42,500. Repeating that mistake accumulates drift. The short catch-up loop avoids a 64-bit division helper on RV32. We assume the 64-bit counter won't wrap during the run.
 
 The pending signal can take time to fall after the compare write. The early return handles a repeated interrupt without inventing another millisecond. Both timer registers are 64 bits even on RV32. The read and write helpers must use the platform's safe access sequence. For example, a split read can retry if the high word changes between two reads surrounding the low word.
 
-## Why configure a PLL if the timer already works?
+## What changes on a system with a PLL?
 
-The timebase determines **when** a tick is due. The CPU clock determines how much work the core can do between ticks. At 10 MHz there's a budget of 10,000 CPU cycles per millisecond. At 60 MHz there are 60,000. Neither changes the 2,000 timer counts in our example.
+This section is optional. QEMU runs the example without a programmable PLL. On a physical system you might call a clock driver at the beginning of `platform_init`, before configuring the serial port or enabling interrupts.
 
-The CPU starts on a stable reference clock. It can run `configure_clocks()` at that speed before switching to a faster source. A system with enough processing time at the reference frequency could skip this step.
+The timebase determines **when** a tick is due. The CPU clock determines how much work the core can do between ticks. At 10 MHz there's a budget of 10,000 CPU cycles per millisecond. At 60 MHz there are 60,000. Neither changes the 10,000 timer counts in our example.
+
+In this physical example the CPU starts on a stable reference clock. It can run `configure_clocks()` at that speed before switching to a faster source. A system with enough processing time at the reference frequency could skip this step.
 
 A phase-locked loop (PLL) uses a local oscillator powered by the chip's supply. The reference provides timing. The trick that makes multiplication possible is to **divide the signal on the way back**.
 
@@ -295,7 +408,9 @@ One oscillator can supply several consumers. Changing a post-divider changes one
 
 A lock detector observes the loop. One possible detector counts consecutive reference cycles with phase error inside a tolerance. The actual test varies. Firmware usually reads a status flag instead of measuring every edge itself.
 
-```python
+**`clock.c` · optional physical-board pseudocode, excluded from the build**
+
+```text
 def configure_clocks():
     select_known_good_reference()
     wait_for_switch_or_fail()
@@ -323,7 +438,7 @@ The delay lets the circuit settle. The flag tells us the detector's verdict. A t
 
 Here `independent_timer` can read the same fixed-rate `mtime` counter before we enable its interrupt. Reading time and requesting an interrupt are separate operations. If the timeout depended on the PLL being configured, a failure could freeze the timeout itself.
 
-Once the switch completes, `platform_init` sets up the reporting device at the new peripheral frequency and arms the timer. That accounts for every call on the path to `main`. We still owe the assembler concrete addresses for the stack, the trap table and the jump at the start of this article.
+On that physical system, after the switch, `platform_init` would set up the reporting device at the new peripheral frequency and arm the timer. That accounts for every call on the path to `main`. We still owe the assembler concrete addresses for the stack, the trap table and the jump at the start of this article.
 
 ## Link the firmware and produce the download image
 
@@ -332,6 +447,8 @@ We now have code in several files and references to symbols like `stack_top` tha
 Let's follow two names through the link. We **defined** `reset_vector` in assembly and need the linker to put it at a particular address. We **used** `bss_begin` in assembly and need the linker to define it for us. Both jobs belong in a linker script, which we'll call `layout.ld`.
 
 Here's the complete script for our simplified RAM example. Read it as instructions to the linker on the build host. The CPU will only see the resulting bytes and addresses.
+
+**`layout.ld` · complete file**
 
 ```text
 ENTRY(_start)
@@ -361,6 +478,8 @@ SECTIONS {
 
 ### 1. Pick the entry point and describe the available memory
 
+**`layout.ld` · annotated excerpt**
+
 ```text
 ENTRY(_start)
 MEMORY { ram (rwx) : ORIGIN = APP_BASE, LENGTH = APP_CAPACITY }
@@ -381,6 +500,8 @@ Where do those capitalized names come from? Our build passes four numeric values
 ### 2. Read an input section and an output section separately
 
 The compiler and assembler have already grouped the contents of each object file into **input sections**. Inside `SECTIONS`, we specify how those pieces become **output sections** in the final ELF. Take one line from the middle of the script.
+
+**`layout.ld` · annotated excerpt**
 
 ```text
 .data   : { *(.data .data.*) } > ram
@@ -415,6 +536,8 @@ This also explains why the [order of wildcard rules](https://sourceware.org/binu
 
 ### 4. Give the startup loop its two addresses
 
+**`layout.ld` · annotated excerpt**
+
 ```text
 .bss (NOLOAD) : {
     bss_begin = .;
@@ -447,7 +570,7 @@ For the last check, imagine 256 bytes remain above BSS and we budget 320 bytes f
 
 The linker can now resolve the jump. If the reset instruction is at address `R` and startup begins at `S`, it encodes the relative offset `S − R` in `j _start`. The linker checks that the displacement fits. The jump reads no symbol names at runtime.
 
-You can check both jumps without running the firmware. In a test link of the snippets above with placeholder drivers, the disassembly reduced to these relative positions.
+You can check both jumps without running the firmware. In the QEMU build, the disassembly reduced to these relative positions.
 
 ```text
 reset_vector + 0     j _start          # _start followed four bytes later
@@ -461,7 +584,7 @@ The first distance can change when the layout changes. The jump to the timer han
 
 Go back to the expression `now - last >= report_every`. It mentions three variables. How many RAM reads does the comparison need once we've taken our snapshot of `ticks`? In this build, just **one**. To see why, let's put the linker map next to the compiler's instructions.
 
-Here's the application RAM from the RV32 test link, with addresses replaced by symbols. Let `D` be the first byte of `.data`. Offsets are in bytes. The drawing omits alignment gaps and isn't to scale.
+Here's the application RAM from the RV32 test link, with addresses replaced by symbols. Let `D` be the first byte of `.data`. Offsets are in bytes. The drawing omits alignment gaps in the code and isn't to scale.
 
 ```text
 Lower addresses
@@ -472,7 +595,10 @@ D           ├─────────────────────�
             │ .data   report_every   (4 bytes)   │
 D + 4       ├────────────────────────────────────┤ ← bss_begin
             │ .bss    ticks          (4 bytes)   │
-D + 8       ├────────────────────────────────────┤ ← bss_end
+            │         Alignment gap    (4 bytes) │
+D + 12      ├────────────────────────────────────┤
+            │         deadline         (8 bytes) │
+D + 20      ├────────────────────────────────────┤ ← bss_end
             │         Unused space               │
             ├────────────────────────────────────┤ ← stack reserve begins
             │             ↑ grows toward low RAM │
@@ -493,13 +619,15 @@ Read the diagram at a moment when `main` is running outside a call or interrupt.
 | `last` | Register `s3` | Initialized to zero, then updated from the reported sample. |
 | `now` | Register `s0` | Loaded from `ticks` once per loop iteration. |
 
-The timer driver in this test link is a placeholder. A C implementation could declare `period` and `deadline` as uninitialized file-scope `static uint64_t` objects. They would normally occupy another 16 bytes in `.bss`, plus any alignment padding. `start_machine_timer` would set them before enabling interrupts. The hardware counter and compare registers themselves live outside these program sections.
+In the tested build, `platform.c` contributes the static 64-bit variable `deadline`. Four padding bytes after `ticks` align it to an eight-byte boundary. `PERIOD` is a preprocessor constant, so it needs no RAM slot. The timer registers themselves are memory-mapped devices outside the application sections. Check your map for the exact offsets produced by your compiler.
 
 ### Follow one comparison through the registers
 
 Here's the relevant part of the optimized disassembly, with symbolic operands in place of the address calculations and unrelated instructions omitted.
 
-```asm
+**`app.c` · annotated disassembly of `main`, for reading only**
+
+```text
     addi sp, sp, -32
     # Save the caller's return address and saved registers.
     li   s3, 0                  # last = 0
@@ -522,6 +650,8 @@ This also explains why an interrupt wrapper must save registers. Imagine a tick 
 
 ### Check the map yourself
 
+**Terminal · after `make`**
+
 ```sh
 llvm-nm -n firmware.elf
 llvm-readelf -S firmware.elf
@@ -539,7 +669,7 @@ We can finally answer the question we set aside at the reset vector. How does th
 Build host                                  Download host
 
 vectors.S  startup.S  traps.S
-platform.c  clock.c  app.c
+platform.c  app.c
                   │
           assemble and compile
                   │
@@ -559,27 +689,40 @@ layout.ld ───► linker
                                       │
                      fence.i → reset vector → _start
                                       │
-                     runtime → traps → clocks → main
+                     runtime → traps → timer → main
 ```
 
 In the build below, `platform.c` contains the timer and reporting drivers, including `platform_init`. The build configuration supplies the memory constants. We keep the ELF and map for debugging.
 
-```python
-objects = assemble(["vectors.S", "startup.S", "traps.S"])
-objects += compile(["platform.c", "clock.c", "app.c"])
-elf = link(objects, script="layout.ld", defines=memory_constants,
-           standard_startup=False, discard_unused_sections=True,
-           map_file="firmware.map")
-image = extract_flat_binary(elf)
-manifest = {
-    "load_at": lowest_load_address(elf),
-    "jump_to": symbol(elf, "reset_vector"),
-    "reserved": runtime_regions(elf, memory_constants)
-}
-save(image, manifest)
+**`Makefile` · complete file**
+
+```make
+.RECIPEPREFIX := >
+OBJS = vectors.o startup.o traps.o app.o platform.o
+FLAGS = --target=riscv32-unknown-elf -march=rv32im_zicsr_zifencei -mabi=ilp32 -mno-relax
+.PHONY: all run
+all: firmware.bin
+
+%.o: %.S
+>clang $(FLAGS) -c $< -o $@
+
+%.o: %.c
+>clang $(FLAGS) -msmall-data-limit=0 -ffreestanding -O1 -c $< -o $@
+
+firmware.elf: $(OBJS) layout.ld
+>ld.lld -m elf32lriscv --gc-sections --no-relax -Map=firmware.map \
+    --defsym=APP_BASE=0x80000000 --defsym=APP_CAPACITY=0x100000 \
+    --defsym=STACK_RESERVE=4096 --defsym=VECTOR_ALIGN=256 \
+    -T layout.ld $(OBJS) -o $@
+
+firmware.bin: firmware.elf
+>llvm-objcopy -O binary $< $@
+
+run: firmware.bin
+>python3 boot.py
 ```
 
-An ELF file carries addresses, an entry point and, before stripping, symbols. A flat binary is just bytes. Our loader keeps a small manifest so it can answer three different questions.
+`make` uses Clang's RV32 target and links directly with LLD, so there are no implicit startup files or libraries. `llvm-objcopy` extracts the flat image. `make run` then invokes the host script. The binary contains no symbol table, so the script reads addresses from the matching ELF with `llvm-nm`.
 
 | Question | Answer in this example |
 |---|---|
@@ -595,42 +738,61 @@ The stub takes 16 bytes. Could we just append it to the image? Consider our two 
 
 Now try placing the stub at `align_up(load_at + file_size, alignment)`. You might have just put executable code over live runtime storage. Alignment tells you where a boundary falls. It says nothing about who owns the bytes.
 
-We'll reserve a separate executable scratch range for the stub. Here's the complete host-side handoff for this design.
+The Makefile reserves the first MiB of the emulator's RAM for the application. The stack grows down from its upper boundary. We put the 16-byte stub immediately **above** the application's last byte, starting at `stack_top`. This works because QEMU has 128 MiB in this configuration. On a system whose physical RAM ends at `stack_top`, that address would be invalid.
+
+**Terminal · run from the source directory**
+
+```sh
+make firmware.bin
+python3 boot.py
+```
+
+These two commands are equivalent to `make run`. The script uses [QEMU's generic loader](https://www.qemu.org/docs/master/system/generic-loader.html) twice. Only the stub load specifies `cpu-num=0`, so that load also sets the initial PC.
+
+**`boot.py` · complete file**
 
 ```python
-hold_cpu()
-image, info = read_build_outputs()
-stub = make_stub(info.jump_to)
-slot = aligned_start(reserved_executable_scratch)
-require(fits(slot, stub, reserved_executable_scratch))
-require(disjoint(range_of(slot, stub), info.reserved))
-require(valid_image_and_entry(image, info))
+import os
+import struct
+import subprocess
 
-write_memory(info.load_at, image)
-write_memory(slot, stub)
-wait_for_transfers_to_finish()
-make_external_writes_visible_to_cpu()
-ensure_first_fetch_is_fresh(slot)
-set_initial_pc(slot)
-release_cpu()
+def symbol(name):
+    table = subprocess.check_output(
+        ["llvm-nm", "firmware.elf"], text=True)
+    return next(int(row.split()[0], 16) for row in table.splitlines()
+                if row.split()[-1] == name)
+
+entry = symbol("reset_vector")
+slot = symbol("stack_top")  # first byte outside application RAM
+assert entry % 4 == 0 and slot % 4 == 0
+assert entry + os.path.getsize("firmware.bin") <= slot
+assert slot + 16 <= 0x80000000 + 128 * 1024**2
+high = ((entry + 2048) >> 12) & 0xfffff
+low = entry & 0xfff
+with open("stub.bin", "wb") as f:
+    f.write(struct.pack("<4I", high << 12 | 0x537,
+                        low << 20 | 0x50513, 0x100f, 0x500e7))
+
+os.execlp("qemu-system-riscv32", "qemu-system-riscv32",
+          "-machine", "virt", "-m", "128M", "-smp", "1",
+          "-bios", "none", "-nographic", "-nic", "none",
+          "-device", f"loader,file=firmware.bin,addr={entry:#x},force-raw=on",
+          "-device", f"loader,file=stub.bin,addr={slot:#x},force-raw=on,cpu-num=0")
 ```
 
 Those last operations depend on the platform. A download interface may acknowledge a transfer before all writes have reached memory. A CPU may also have cached code at the stub address from a previous run. The boot protocol needs a way to fetch the stub reliably, such as a documented reset guarantee or a coherent loading mechanism. **The stub cannot fix a stale copy of its own first instruction before it runs.**
 
 ### What the CPU executes first
 
-For an aligned address that fits in 32 bits, the host can generate the stub directly.
+The four little-endian words in `boot.py` encode these instructions. The Python expression for `high` adds 2048 before shifting to compensate for a negative low immediate.
 
-```python
-def make_stub(target):
-    low = sign_extend(target & 0xfff, bits=12)
-    high = ((target - low) >> 12) & 0xfffff
-    return encode_four_32_bit_instructions([
-        LUI(a0, high),
-        ADDI(a0, a0, low),
-        FENCE_I(),
-        JALR(ra, a0, 0)
-    ])
+**`boot.py` → `stub.bin` · symbolic disassembly**
+
+```text
+lui   a0, high
+addi  a0, a0, signed_low
+fence.i
+jalr  ra, 0(a0)
 ```
 
 `lui` places 20 bits above 12 zero bits. `addi` supplies the signed remainder. Try three offsets from a fictional page boundary `P`, a multiple of 4096.
@@ -653,12 +815,22 @@ This explains why searching the firmware disassembly for this particular `fence.
 
 ## Verify the first second
 
-Use one boot to verify the control flow and a fresh uninterrupted run to measure timing. On the first boot, stop at four boundaries.
+For a first check, run `make run` and observe three successive reports. Exit QEMU before inspecting the generated files.
+
+**Terminal · inspect the compiled firmware and generated stub**
+
+```sh
+llvm-readelf -h firmware.elf
+llvm-objdump -d firmware.elf > firmware.lst
+od -An -tx1 stub.bin
+```
+
+For a deeper investigation with a debugger, use one boot to verify the control flow and a fresh uninterrupted run to measure timing. On the first boot, stop at four boundaries.
 
 1. **Before release**, read the configured initial PC and disassemble four instructions there. Compare the bytes with the host's generated stub.
 2. **At the indirect jump**, compare `a0` with `reset_vector` in the link map. Check the ELF entry separately with `readelf -h`.
 3. **At startup**, step through the reset jump and stop just after loading `sp`. Compare it with `stack_top`. After clearing BSS, inspect a zero-initialized variable. Check the trap table address and mode in `mtvec`.
-4. **Before main**, read both the PLL lock flag and the selected CPU clock source. If timing is still wrong, check the output divider against an independent time reference.
+4. **Before main**, check that the timer compare value is programmed and the interrupt enable bits are set. On a physical system with a PLL, also check lock and clock selection.
 
 Finally, break at `main` and check that `report_every` is 1000. Interrupts are already enabled, so `ticks` may have advanced. To catch its initial zero, stop just after the BSS clear instead.
 
