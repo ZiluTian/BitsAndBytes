@@ -14,7 +14,7 @@ The first CUDA version of the simulator took about 20 seconds to process ten sma
 
 In [Part 1]({{ site.baseurl }}/cuda-simulator-backend/), I described how I kept intermediate results on the GPU between layers. That solved the problem of unnecessary transfers between CPU and GPU. It still left the simulator allocating temporary memory and copying data **within** the GPU every time a layer ran.
 
-I investigated those costs separately. The first change reduced the ten-image run to about 4.5 seconds. A later profile revealed a different problem. The simulator was making millions of copy requests, each moving an average of just 26 bytes.
+I investigated those costs separately, and each fix became a small rule: hand a finished workspace to the next caller, describe a padded tensor as one rectangle per channel, and give a long-lived result an owner. The first change reduced the ten-image run to about 4.5 seconds. A later profile revealed a different problem: the simulator was making millions of copy requests, each moving an average of just 26 bytes.
 
 ## Why small images exposed the problem
 
@@ -22,7 +22,7 @@ Convolution and pooling use temporary storage while computing their outputs. A c
 
 The implementation allocated those workspaces when a layer began and released them when it finished. That kept ownership simple. It also meant that two consecutive calls with identical requirements paid the same allocation cost twice.
 
-On the shared GPU I was using, an allocation and release could take 3–4 milliseconds under load. A small image reduces the amount of arithmetic a layer performs. It does little to reduce the number of times the layer asks for memory. As the computation gets shorter, those requests account for a larger share of elapsed time.
+On the shared GPU I was using, an allocation and release could take 3–4 milliseconds under load. A small image reduces the amount of arithmetic a layer performs. It does little to reduce the number of times the layer asks for memory. As the computation gets shorter, those requests account for a larger share of elapsed time. If the request count is fixed by the model, the lever is no longer the requests but the storage: an allocation that outlives the call that asked for it can satisfy the next request without returning to the allocator.
 
 ## Reuse storage when the previous contents no longer matter
 
@@ -64,7 +64,7 @@ I compared the original convolution and pooling implementation with a version th
 
 The small validation run finished about **4.4 times as fast**. The full tuning task saved about 75 seconds, a smaller proportional improvement because much of its work happened outside these operators.
 
-I then moved the workspace logic into a shared facility and extended it to operations such as finding the minimum and maximum of a tensor. Back-to-back tests showed little additional change in elapsed time. The benefit of that refactoring was a consistent way to manage temporary storage across operators.
+I then moved the workspace logic into a shared facility and extended it to operations such as finding the minimum and maximum of a tensor. Back-to-back tests showed little additional change in elapsed time. The benefit of that refactoring was a consistent way to manage temporary storage across operators. The null result was informative. Extending the scratchpads changed how storage was managed but not how fast the run finished, which meant the remaining time was being spent somewhere the scratchpads did not reach. The profile that followed looked for it.
 
 ## The next profile pointed to tiny copies
 
@@ -161,6 +161,8 @@ Next request      120 bytes → reuse that block → 40 bytes too small
 ```
 
 The fix was to allocate the full 128 bytes when creating a block in that bucket. Every subsequent request assigned to it then fits. I also limited the total memory held by the pool and released its idle blocks along with the scratchpads when the simulator library unloaded.
+
+The pool also closes the profile's open question about releasing device memory. A block held by its owner is never returned to the allocator, and a block its owner releases goes back to the pool's free list instead. The occasional delays of up to 146 ms therefore had far fewer opportunities to occur. The releases that remain are the idle blocks freed when the simulator library unloads — the same teardown point where Part 1 frees the mirror registry.
 
 ## Verifying the result
 

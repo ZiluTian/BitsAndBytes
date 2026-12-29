@@ -12,15 +12,17 @@ description: "How I kept intermediate results on the GPU while preserving Python
 
 When I added CUDA support to a CPU simulator, I wanted engineers to be able to inspect the output of any layer from Python. I also wanted a model with hundreds of layers to run from start to finish without copying a single intermediate result back to the CPU unless someone asked to see it.
 
-On the CPU, the simulator had provided both behaviors almost for free. The native C library wrote each result into memory that Python could read directly. With CUDA, keeping that same memory up to date after every layer would mean downloading every result, even when the next GPU operation was its only consumer.
+On the CPU, the simulator provided both behaviors almost for free: the native C library wrote each result into memory that Python could read directly. With CUDA, keeping that memory up to date after every layer would mean downloading every result, even when the next GPU operation was its only consumer.
 
-I chose to leave intermediate results on the GPU and copy them back on demand. That decision changed what the runtime had to remember between calls. It needed to know **which copy held the latest data** and **how long the GPU allocation had to remain valid**.
+I chose to leave intermediate results on the GPU and copy them back on demand. The choice moved work from the data path into the runtime. Every buffer now carried two open questions: **which copy holds the latest data**, and **how long the GPU allocation must remain valid**.
 
-I underestimated the second problem. During setup, the C simulator saved a GPU address for an operation it would execute later. Python then released the last view of the buffer. Its reference count reached zero, the runtime freed the allocation, and C was left holding an invalid address.
+I underestimated the second question. In C, an address is only a number: copying one creates no reference, and a number remembers nothing about ownership. That fact turned an ordinary cleanup into a crash. The C library prepared one operation by copying a GPU address into its operation state, to be read when the operation ran. Python then dropped the last reference to the buffer that address described. The runtime freed the allocation, and C was still holding the number.
+
+The rest of the article follows the two questions in the order the failures forced them. The lifetime question produced a use-after-free and, much later, a leak across library reloads. The freshness question produced something quieter: runs that finished successfully and returned wrong numbers.
 
 ## Where a round trip enters the execution path
 
-The diagram below follows two layers through the simulator. In the first version, the runtime keeps the CPU copy current after every operation. In the second, Python requests only the final result.
+The diagram below follows two layers through the simulator. In the first version, the runtime keeps the CPU copy current after every operation: each result makes a round trip from the GPU back into memory Python can read. In the second version, Python requests only the final result, and everything between stays on the GPU.
 
 ```text
 Copy after every operation
@@ -39,11 +41,11 @@ Keep the intermediate on the GPU
 
 To support the second path, I paired each CPU allocation with a GPU allocation called a *device mirror*. If Python requested the convolution output for debugging, the runtime could download it at that point. Otherwise, pooling could read it directly from the mirror.
 
-The challenge was to make that decision consistently across every layer, including operations that accessed the same memory through different Python objects.
+The challenge was to make that decision consistently across every layer, including operations that accessed the same memory through different Python objects. Before that challenge could be met, one precondition needed attention: the mirrors only exist in runs that explicitly choose the CUDA path.
 
 ## Selecting the execution path
 
-I made CUDA an explicit choice for simulation. The CPU implementation remained the default, and the path used to run on the physical accelerator continued to load its own library.
+CUDA was therefore an explicit choice, not a default. The CPU implementation remained the default, and the path used to run on physical hardware continued to load its own library.
 
 ```text
 select_backend(target, requested_backend):
@@ -59,15 +61,15 @@ select_backend(target, requested_backend):
     return library
 ```
 
-The last two checks protect the meaning of a test result. If a machine has a CPU-only library or an unusable GPU, a successful CPU run would tell us nothing about CUDA support. An explicit CUDA request therefore fails at startup when the required backend is unavailable.
+The last two checks protect the meaning of a test result. If a machine has a CPU-only library or an unusable GPU, a successful CPU run would tell us nothing about CUDA support. An explicit CUDA request therefore fails at startup when the required backend is unavailable. A "CUDA" run must never become a silent CPU run.
 
-The Python bindings exposed a small set of memory operations, including allocation, release and copies in each direction. I put the synchronization decisions in the runtime's buffer handling so that individual layers could continue to use the existing operator interface.
+The Python bindings exposed a small set of memory operations, including allocation, release and copies in each direction. I put the synchronization decisions in the runtime's buffer handling so that individual layers could continue to use the existing operator interface. The design was now complete on paper. The first packaged release was about to test it.
 
 ## A crash on the first operation
 
-One release of the packaged CUDA libraries crashed on the first operation of every model. The failure was a segmentation fault, which means the CPU tried to access memory it could not legally read or write.
+The release crashed on the first operation of every model. The failure was a segmentation fault: the CPU tried to access memory it could not legally read or write.
 
-The common factor was a diagnostic feature in the packaged build. It recorded tensor contents during execution. In the CPU simulator, the diagnostic routine could read the bytes directly from a buffer address. The CUDA build passed it an address in GPU memory. The CPU tried to read that address as if it pointed to ordinary host memory.
+A failure that repeats on every model points away from the operator code and toward something every failing build shared. The common factor was a diagnostic feature in the packaged build. It recorded tensor contents during execution. In the CPU simulator, the diagnostic routine could read the bytes directly from a buffer address. The CUDA build passed it an address in GPU memory. The CPU tried to read that address as if it pointed to ordinary host memory.
 
 ```text
     Native operation receives a valid GPU address
@@ -81,7 +83,7 @@ The common factor was a diagnostic feature in the packaged build. It recorded te
 
 I rebuilt the libraries with tensor dumping disabled. A diagnostic tool that needs to inspect this data would have to copy it into CPU-accessible memory first.
 
-The failure also changed how I tested releases. I added a check that inspects the packaged binaries for calls to the unsafe diagnostic routine from the simulator entry point. It runs even on machines without a GPU. I paired it with a small model run in separate CPU and CUDA processes so each test loads its own library from a clean state. The binary check catches the original build mistake. The model run checks whether the delivered library actually works.
+The crash also changed how I tested releases. I added a check that inspects the packaged binaries for calls to the unsafe diagnostic routine from the simulator entry point. It runs even on machines without a GPU. I paired it with a small model run in separate CPU and CUDA processes so each test loads its own library from a clean state. The binary check catches the original build mistake. The model run checks whether the delivered library actually works.
 
 This crash involved a valid pointer used by the wrong processor. A second failure involved a pointer that had already been freed. To explain how that happened, it helps to look at how the simulator shares memory.
 
@@ -114,7 +116,7 @@ Sharing the record is just as important as sharing the pointer. Otherwise, a wri
 
 ## What the reference counter measures
 
-I kept a registry keyed by the starting address of each host block. Each entry holds a device pointer, its capacity, two flags that track changes to the data, and a reference counter called `refs`.
+If one record serves every view of a block, the runtime needs a count of those views, and it needs to know exactly what that count means. I kept a registry keyed by the starting address of each host block. Each entry holds a device pointer, its capacity, two flags that track changes to the data, and a reference counter called `refs`.
 
 The counter answers a narrow question. **How many Python buffer views are attached to this entry?** Assigning a second Python variable to the same view leaves the count unchanged. Creating another view of the block increments it. Passing an existing view to ten operations also leaves the count unchanged.
 
@@ -129,7 +131,7 @@ Here is how two views share a single entry. The addresses are symbolic.
 | Close B | None | 0 | P |
 | Attach a new view C to H | C | 1 | P |
 
-The last two rows describe the decision that fixed the bug. To see why the registry retains P at zero, we need to look at what happened during a native call.
+The last two rows describe the decision that fixed the crash from the introduction: even at zero views, the registry keeps the device pointer. To see why the allocation must outlive its last view, we need to look at what a native call does with the pointer.
 
 ## How a C pointer outlived its Python wrapper
 
@@ -137,7 +139,7 @@ Python prepared an operation by filling a descriptor, a small structure containi
 
 Copying a pointer in C copies a number. It creates no Python reference to the object that supplied the number. Python can therefore reclaim a temporary wrapper as soon as the last Python reference disappears, even while the C code still needs the address.
 
-The failure occurred between setup and execution. The following trace isolates the case where a temporary view is the only attachment.
+The failure occurred between preparation and execution. The following trace isolates the case where a temporary view is the only attachment.
 
 ```text
 Time    Python runtime                    Native C simulator
@@ -158,7 +160,7 @@ Time    Python runtime                    Native C simulator
 
 In the original implementation, step 3 freed P. At step 4, the native runtime encountered a freed pointer while checking whether the address referred to device memory. This is a *use-after-free*. It can occur even on a single thread, before the GPU starts executing the operation.
 
-Clearing the address in the Python descriptor could prevent that descriptor from being reused accidentally. It could do nothing to the copy C had already saved. Even keeping the wrapper alive until the setup function returned would leave the same gap between steps 2 and 4.
+Two obvious repairs both leave the gap open. Clearing the address in the Python descriptor could prevent that descriptor from being reused accidentally, but it could do nothing to the copy C had already saved. Keeping the wrapper alive until the setup function returned would leave the same gap between steps 2 and 4. Neither touches the rule that freed the allocation at zero. The fix had to separate two things the design had merged: the lifetime of a view, and the lifetime of the allocation it points to.
 
 ### Separating view lifetime from allocation lifetime
 
@@ -190,7 +192,7 @@ This approach trades memory for a simpler lifetime rule. The registry can retain
 
 ## When a larger view changes the device address
 
-A shared record can stay alive while its device pointer changes. Suppose A attaches to a 4 KiB mirror at P. Later, B requests 8 KiB for the same host block. The backend allocates Q, copies the existing 4 KiB from P to Q on the GPU, then updates the shared entry.
+A retained record is not a frozen record. A shared record can stay alive while its device pointer changes. Suppose A attaches to a 4 KiB mirror at P. Later, B requests 8 KiB for the same host block. The backend allocates Q, copies the existing 4 KiB from P to Q on the GPU, then updates the shared entry.
 
 ```text
                          Before growth       After growth
@@ -204,6 +206,8 @@ A still holds P in its descriptor. Before passing A to the next operator, the ru
 This distinction matters for memory accounting. The registry tracks the current pointer Q. Counting registry entries cannot tell us how much memory earlier allocations such as P still occupy. I return to that limitation below.
 
 ## Keeping the two copies consistent
+
+Validity is not freshness. The rules above kept every allocation alive; they say nothing about whether the bytes inside are current. The first question is the harder one: a stale copy raises no error. It simply returns a plausible number.
 
 I used two flags to track changes on the host and device. The following table describes the decisions they support. In this example Python replaces the entire input when it writes new data.
 
@@ -253,7 +257,7 @@ The reference count alone cannot distinguish these cases. A new view at the same
 
 ## Why the first run could pass and the next one could be wrong
 
-Retaining mirrors fixed the lifetime problem, but it also made the simulator dependent on every writer reporting changes. One path updated quantization coefficients through a raw C pointer. The write went straight into the host block, bypassing the Python view that normally recorded the change.
+The flags answer the question only if every writer raises them. Retention made the dependency strict: a mirror now outlives the call that created it, and the first run's mandatory upload hides a missing notification until a second run brings different data. One path violated the dependency. It updated quantization coefficients through a raw C pointer. The write went straight into the host block, bypassing the Python view that normally recorded the change.
 
 On the first run, a newly created mirror always needs an upload. That initial copy can hide the missing notification. Consider what happens when the same model runs again with a different scale.
 
@@ -279,7 +283,7 @@ A focused regression test for this failure needs two different inputs or coeffic
 
 ### When C holds a copy of the descriptor
 
-A related issue affected weights prepared before the CUDA library was loaded. During model construction, a native structure received a copy of the weight descriptor. At that point the device address was empty. Attaching a mirror later updated the original descriptor, but the copy embedded in the native structure still held the old address.
+A notification moves data. It cannot move an address. A related issue affected weights prepared before the CUDA library was loaded. During model construction, a native structure received a copy of the weight descriptor. At that point the device address was empty. Attaching a mirror later updated the original descriptor, but the copy embedded in the native structure still held the old address.
 
 I refreshed the embedded descriptor before CUDA execution. Replacing the entire descriptor also overwrote a format-specific adjustment made during construction, so I had to reapply that adjustment to the fresh copy. I kept this refresh specific to CUDA to preserve the existing CPU behavior.
 
@@ -287,7 +291,7 @@ These failures called for different fixes. When a coefficient changed, the runti
 
 ## A leak that only appeared across library reloads
 
-Keeping device memory alive solved the use-after-free, but my initial design assumed the simulator library would stay loaded for the life of the process. That assumption held in a one-model test. It failed when the runtime switched targets and loaded a different library without exiting.
+Keeping device memory alive solved the use-after-free, but it came with an assumption: the simulator library would stay loaded for the life of the process. That assumption held in a one-model test. It failed when the runtime switched targets and loaded a different library without exiting.
 
 The GPU context survived the switch. The previous library's workspace pointers and mirror registry became unreachable while their allocations still occupied GPU memory. Repeating the switch could accumulate another set of allocations each time.
 
@@ -312,7 +316,7 @@ The regression test runs a model, releases the device resources, repeats the rel
 
 ## Correct results were the first milestone
 
-I checked CPU and CUDA execution on the same model and compared output bytes against reference runs. I also checked that the packaged libraries exposed the expected functions. A passing test against a local build offers little assurance if users load a different binary.
+Every rule above ended in a test. Rules are only as good as their verification, and verification came before speed: a fast wrong answer is worse than a slow right one. I checked CPU and CUDA execution on the same models and compared output bytes against reference runs. Across three device families, the GPU dumps matched the CPU dumps byte for byte. I also checked that the packaged libraries exposed the expected functions: a passing test against a local build offers little assurance if users load a different binary.
 
 The first performance measurements were less encouraging. On one small-image workload, the CUDA simulator took about **2.5 times as long as the CPU simulator**. Keeping intermediates on the GPU had removed one source of unnecessary work. It had left two others inside the native implementation.
 
