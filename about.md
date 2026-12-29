@@ -18,9 +18,6 @@ Conventions the notes follow:
 - **Measurements over vibes.** Where something is "faster", the post carries
   the numbers and how they were produced.
 
-Links:
-
-- Source for this site: [github.com/ZiluTian/BitsAndBytes](https://github.com/ZiluTian/BitsAndBytes)
-- RSS/Atom feed: [/feed.xml]({{ '/feed.xml' | relative_url }})
+[View the site source on GitHub](https://github.com/ZiluTian/BitsAndBytes)
 
 Personal project; the notes and opinions here are my own.
