@@ -10,19 +10,19 @@ description: "Why a GPU pointer remained in use after the last Python view close
 
 *Accelerating a neural network simulator · Part 1 of 2*
 
-Consider two consecutive layers in a neural network. A convolution produces an image, and a pooling operation reduces its resolution. If both run on the GPU, the output of the first layer is already where the second layer needs it. Why send that image back to the CPU?
+The simulator freed a GPU buffer between the call that configured an operation and the call that executed it. When the C code tried to use the buffer, the address it had saved was already invalid. The GPU had yet to start the computation.
 
-That question shaped how I added CUDA support to a simulator for a neural network accelerator. The simulator lets engineers check how a model will behave on the target hardware. A native library already provided CUDA implementations of the operations. My task was to make them available to a Python runtime that had always managed its data in CPU memory.
+The reference counter was correct. It had reached zero because Python had released the last view of the buffer. During setup, however, the C code had copied the device address into its own operation state. That copy gave C everything it needed to access the data and gave Python no indication that the data was still in use.
 
-One failure surfaced when the last Python object referring to a GPU buffer disappeared. The reference count reached zero, yet the simulator was about to use the buffer. Understanding how that could happen required following the same address through Python and C.
+I ran into this use-after-free while adding CUDA support to a neural network accelerator simulator. The native library already had GPU implementations of the operators. My job was to integrate them into a Python runtime whose memory management assumed that Python and C could read and write the same CPU buffers.
 
-The runtime had to keep working for users without a GPU. For users who selected CUDA, it had to produce the same results even when Python inspected an intermediate value, changed an input or reused a buffer for a different layer.
+The failure exposed a distinction that shaped the rest of the design. **A view tells the runtime how to interpret a block of memory. Its lifetime tells us very little about when the last consumer will finish using that memory.**
 
-## Where the data needs to move
+## What changed when data stayed on the GPU
 
-On the CPU, the runtime and the native library could both access the same memory. The runtime passed a description of a buffer to the library, and the library wrote its result there. Python could read the new values as soon as the call returned.
+In the CPU simulator, Python could inspect a layer's output by reading the same memory the C library had just written. I wanted to preserve that behavior for engineers debugging a model. During a normal run, however, hundreds of layers might execute without Python inspecting a single intermediate value.
 
-A direct adaptation of that interface would download the result of every GPU operation. For our two layers, that would introduce a round trip for an image the CPU never uses.
+The simplest way to keep every CPU buffer current was to download each result as soon as the GPU produced it. For two consecutive layers, that policy would move the intermediate tensor twice.
 
 ```text
 Copy after every operation
@@ -39,7 +39,9 @@ Keep the intermediate on the GPU
     CPU result ◄── GPU pooling
 ```
 
-I kept the CPU buffer and associated it with an allocation in GPU memory. I'll call that allocation a *device mirror*. The two copies can temporarily differ. The runtime needs to know which one has the latest data before it lets a reader use it.
+Instead, I paired each CPU allocation with a GPU allocation called a *device mirror*. I deferred the download until a CPU reader requested the data. That decision made the lifetime problem unavoidable. A GPU result could remain in use across several calls, long after the Python view that produced it had gone out of scope.
+
+The runtime now had two independent decisions to make. Could it safely release the allocation? And if a caller wanted to read it, which copy held the latest values? I used a shared registry to track both, with separate rules for ownership and synchronization.
 
 ## Selecting the execution path
 
