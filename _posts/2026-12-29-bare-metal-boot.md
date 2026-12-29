@@ -3,50 +3,39 @@ title: "Firmware programming on RISC-V"
 date: 2026-12-29 00:00:00 +0000
 permalink: /bare-metal-boot/
 tags: [riscv, bare-metal, firmware]
-description: "Trace a missing instruction through the linker, a download tool, a four-instruction boot stub, the trap table and the clock circuit that gets the CPU up to speed."
+description: "Build a timer-driven RISC-V program from reset to main. Set up RAM, handle interrupts, configure a PLL, link the image and test it after download."
 ---
 
 # Firmware programming on RISC-V
 
-The CPU is supposed to execute `fence.i` before it enters my freshly downloaded firmware. I disassemble the entire executable and search for the instruction. Nothing. Did the linker throw it away?
+What has to work before a bare-metal C program can count one second? Let's write a program that increments a counter every millisecond and reports it once a second. It's small enough to follow all the way from the first instruction to the first timer interrupt.
 
-Here's a clue. I can change the first instruction the CPU executes **without rebuilding the firmware**. The download tool gets a turn after the linker finishes.
+We'll use a fictional single-core, 32-bit RISC-V system running in machine mode. It has executable RAM, a timer, a programmable clock and a host that can set the initial program counter. Memory locations are symbolic. The snippets mix assembly with pseudocode so we can follow the design without a particular board or toolchain.
 
-Let's follow one boot from source files to `main()`. We'll use a fictional 32-bit RISC-V system with executable RAM, a host that can set the initial program counter, and a CPU that supports instruction fences and vectored machine traps. All memory locations are symbolic. The assembly illustrates the instructions involved, and the build, loader and clock routines are pseudocode.
+## Start with the application
 
-## Two programs arrive in RAM
+```c
+volatile uint32_t ticks;                 // .bss
+volatile uint32_t report_every = 1000;   // .data
 
-Read the left column first. Then follow the arrow from the firmware's entry symbol over to the right.
-
-```text
-Build host                                  Download host
-
-vectors.S  startup.S  traps.S  app.c
-    │          │         │       │
-    └──── assemble and compile ──┘
-                  │
-              object files
-                  │
-layout.ld ───► linker
-                  │
-             firmware.elf ── reset symbol ──► generate jump stub
-                  │                                  │
-           extract load image                        │
-                  │                                  │
-             firmware.bin                       stub bytes
-                  │                                  │
-                  └────────── write both to RAM ─────┘
-                                      │
-                           start CPU at the stub
-                                      │
-                     fence.i → reset vector → _start
-                                      │
-                     runtime → traps → clocks → main
+void main(void) {
+    uint32_t last = 0;
+    for (;;) {
+        uint32_t now = ticks;
+        if (now - last >= report_every) {
+            last = now;
+            report(now);
+        }
+        wait_for_interrupt();
+    }
+}
 ```
 
-The stub is a tiny second program. It can live after the firmware in memory and execute first. To see why the loader needs a symbol from the build, let's work out what “the start” means.
+The timer handler will increment `ticks`. The main loop reads it once per iteration so the comparison and the report use the same sample. Here we assume naturally aligned, single-word accesses and one writer. `volatile` makes the compiler perform the reads. It doesn't make a multi-instruction update atomic.
 
-## What the linker knows
+Before this loop can work, `ticks` must start at zero, `report_every` must contain 1000, and the processor must know where to go when the timer fires. We also need to know how many timer cycles make a millisecond. Let's set up each piece.
+
+## Enter through the reset vector
 
 Suppose the assembler sees `j _start` in one file and the label `_start:` in another. It can identify the destination by name, but the distance between those instructions depends on where the linker puts the files' code.
 
@@ -66,121 +55,7 @@ _start:
 
 `.section` groups bytes for the linker. `.global` makes a symbol visible across object files. Here startup defines and exports `_start`. The reference in vectors can remain undefined until link time. Writing `.global _start` there too is optional. You can see the difference with `nm` — look for `U` in the referring object and `T` in the object defining the code.
 
-Here's a simplified linker script for a program that runs entirely in RAM.
-
-```text
-ENTRY(_start)
-MEMORY { ram (rwx) : ORIGIN = APP_BASE, LENGTH = APP_CAPACITY }
-
-SECTIONS {
-    .text : {
-        KEEP(*(.text.reset))
-        *(.text.start)
-        KEEP(*(.text.vectors))
-        *(.text .text.*)
-    } > ram
-    .rodata : { *(.rodata .rodata.*) } > ram
-    .data   : { *(.data .data.*) } > ram
-    .bss (NOLOAD) : {
-        bss_begin = .;
-        *(.bss .bss.*) *(COMMON)
-        bss_end = .;
-    } > ram
-    stack_top = ORIGIN(ram) + LENGTH(ram);
-    ASSERT(bss_end <= stack_top - STACK_RESERVE, "RAM overflow")
-}
-```
-
-The first star in `*(.text.reset)` means “from any input object.” The order puts the reset jump ahead of startup code. `KEEP` preserves sections that hardware can enter even if the linker finds no ordinary call to them. The dot in `bss_begin = .` records the current address.
-
-The build might look like this, with the memory constants supplied by the build configuration.
-
-```python
-objects = assemble(["vectors.S", "startup.S", "traps.S"])
-objects += compile(["clock.c", "app.c"])
-elf = link(objects, script="layout.ld", defines=memory_constants,
-           standard_startup=False, discard_unused_sections=True,
-           map_file="firmware.map")
-image = extract_flat_binary(elf)
-manifest = {
-    "load_at": lowest_load_address(elf),
-    "jump_to": symbol(elf, "reset_vector"),
-    "reserved": runtime_regions(elf, memory_constants)
-}
-save(image, manifest)
-```
-
-An ELF file carries addresses, an entry point and, before stripping, symbols. A flat binary is just bytes. Our loader keeps a small manifest so it can answer three different questions.
-
-| Question | Answer in this example |
-|---|---|
-| Where does byte zero of the image go? | The lowest address of the extracted loadable contents |
-| Where would a loader honoring the ELF entry start? | `_start`, from `ENTRY(_start)` |
-| Where does the CPU actually begin this download? | The stub, which jumps to `reset_vector`, which jumps to `_start` |
-
-The reset jump and ELF entry can lead to the same startup code by different routes. A raw download tool has to choose that route explicitly.
-
-## Why the host can't just append 16 bytes
-
-Imagine the file ends immediately after an initialized variable, `int retries = 3`. The next variable is `int results[1024]`. It needs space at runtime, but the file doesn't need to carry thousands of zero bytes. Startup will clear that space in `.bss`.
-
-Now try placing the stub at `align_up(load_at + file_size, alignment)`. You might have just put executable code inside `results`. Alignment tells you where a boundary falls. It says nothing about who owns the bytes.
-
-We'll reserve a separate executable scratch range for the stub. Here's the complete host-side handoff for this design.
-
-```python
-hold_cpu()
-image, info = read_build_outputs()
-stub = make_stub(info.jump_to)
-slot = aligned_start(reserved_executable_scratch)
-require(fits(slot, stub, reserved_executable_scratch))
-require(disjoint(range_of(slot, stub), info.reserved))
-require(valid_image_and_entry(image, info))
-
-write_memory(info.load_at, image)
-write_memory(slot, stub)
-wait_for_transfers_to_finish()
-make_external_writes_visible_to_cpu()
-ensure_first_fetch_is_fresh(slot)
-set_initial_pc(slot)
-release_cpu()
-```
-
-Those last operations depend on the platform. A download interface may acknowledge a transfer before all writes have reached memory. A CPU may also have cached code at the stub address from a previous run. The boot protocol needs a way to fetch the stub reliably, such as a documented reset guarantee or a coherent loading mechanism. **The stub cannot fix a stale copy of its own first instruction before it runs.**
-
-## Four instructions, including one that sometimes does nothing
-
-For an aligned address that fits in 32 bits, the host can generate the stub directly.
-
-```python
-def make_stub(target):
-    low = sign_extend(target & 0xfff, bits=12)
-    high = ((target - low) >> 12) & 0xfffff
-    return encode_four_32_bit_instructions([
-        LUI(a0, high),
-        ADDI(a0, a0, low),
-        FENCE_I(),
-        JALR(ra, a0, 0)
-    ])
-```
-
-`lui` places 20 bits above 12 zero bits. `addi` supplies the signed remainder. Try three offsets from a fictional page boundary `P`, a multiple of 4096.
-
-| Target | Value after `lui` | What `addi` adds |
-|---|---|---|
-| `P` | `P` | 0 |
-| `P + 36` | `P` | 36 |
-| `P + 4092` | `P + 4096` | −4 |
-
-That last row explains why simply splitting the address into two unsigned pieces fails. The largest positive 12-bit signed immediate is 2047. To land four bytes before the next page, start at the next page and step back four bytes.
-
-For the first row, `addi a0, a0, 0` changes nothing. We could omit it. Keeping it gives the host a fixed 16-byte template for every entry address.
-
-Now imagine replacing version A of a program with version B at the same address. A debugger reads B from RAM, but the CPU may still have instructions from A ready to execute. Once the new bytes are visible to the executing core, [RISC-V's instruction fence](https://docs.riscv.org/reference/isa/unpriv/zifencei.html) synchronizes subsequent instruction fetches on that core. The implementation decides how much cached or prefetched state to discard. Other cores need their own synchronization.
-
-Finally, `jalr ra, 0(a0)` transfers control and saves the address following the stub in `ra`. There's no useful continuation there. Startup must handle a return from `main` itself. A one-way stub could equally use `jalr zero, 0(a0)` to discard the link.
-
-## Why are there so many breakpoints before main?
+## Prepare the C runtime
 
 Once the reset jump reaches `_start`, the CPU needs a stack and a place to send traps. Here's one possible startup sequence. The early steps run in assembly before ordinary C functions can rely on initialized memory.
 
@@ -194,12 +69,19 @@ zero_bytes(bss_begin, bss_end)
 set_mtvec(trap_table, mode=VECTORED)
 configure_clocks()
 initialize_devices_and_clear_pending_interrupts()
-enable_only_handled_interrupts()
 run_constructors()
-exit_to_monitor_or_halt(main())
+configure_periodic_timer(period_us=1000)
+clear_pending_timer_interrupt()
+enable_machine_timer_and_global_interrupts()
+call_main()
+halt_if_main_returns()
 ```
 
 The linker supplies `stack_top`, `bss_begin` and `bss_end`. Loading the address of `stack_top` sets the stack pointer. Reading a word from that address would be a very different operation. On a system that stores initialized data in read-only memory, startup would also copy `.data` to RAM.
+
+In our program the loader supplies the bytes for `report_every`, while the zeroing loop initializes `ticks`. A warm restart is a useful test here. If RAM retains the previous count, skipping that loop can make the first report arrive immediately.
+
+## Route the timer interrupt
 
 Now look at the beginning of a separate, suitably aligned machine trap table.
 
@@ -235,9 +117,22 @@ There's a cost. The second trap can overwrite the original cause and saved progr
 
 You may also see breakpoints **between** the reset jump and the trap table. Check where `mtvec` actually points before counting slots. Bytes before that base can simply be padding. The reset jump skips them.
 
-## How does a slow clock get the CPU this far?
+What goes at `timer_entry`? An interrupt can arrive halfway through a calculation, so the handler has to preserve the registers it changes. A typical assembly wrapper saves the interrupted context before calling C.
 
-We just called `configure_clocks()` from code that was already executing. The CPU must have a working clock to run that function. In this example it starts on a stable reference source and switches later.
+```python
+timer_entry:
+    save_interrupted_registers()
+    acknowledge_and_schedule_next_tick()
+    ticks = ticks + 1
+    restore_interrupted_registers()
+    mret()
+```
+
+The timer driver must clear the condition that raised the interrupt. Otherwise the CPU can immediately re-enter the handler. For an ordinary timer interrupt, leave the saved return PC alone. `mret` uses it to resume the interrupted program.
+
+## Choose a clock for the timer
+
+How can the CPU run `configure_clocks()` before we have configured its clock? The CPU must have a working clock to run that function. In this example it starts on a stable reference source and switches later.
 
 A phase-locked loop (PLL) uses a local oscillator powered by the chip's supply. The reference provides timing. The trick that makes multiplication possible is to **divide the signal on the way back**.
 
@@ -260,7 +155,7 @@ second output   = 300 MHz / 6 = 50 MHz
 
 One oscillator can supply several consumers. Changing a post-divider changes one output. Changing the feedback ratio affects them all. These numbers illustrate the arithmetic only. Real oscillators have operating limits, and a divider field may encode a ratio of five as four.
 
-## How does software know the PLL has settled?
+### Wait for PLL lock before switching sources
 
 A lock detector observes the loop. One possible detector counts consecutive reference cycles with phase error inside a tolerance. The actual test varies. Firmware usually reads a status flag instead of measuring every edge itself.
 
@@ -292,7 +187,166 @@ The delay lets the circuit settle. The flag tells us the detector's verdict. A t
 
 There's a small trap in the timeout. If the timer runs from the very PLL we're waiting for, a failed PLL can freeze the timeout too. That's why the example uses an independent time source.
 
-## Finding the missing instruction
+Suppose our timer takes the 60 MHz CPU clock through a divide-by-six prescaler. That gives us 10 million timer cycles per second, or 10,000 per millisecond.
+
+```python
+timer_hz = selected_source_hz / prescaler
+period_cycles = timer_hz / 1000
+require(period_cycles_is_exact_and_representable())
+program_periodic_timer(period_cycles)
+```
+
+If the CPU switches clocks while the timer stays on its original source, use the timer's actual input frequency in that calculation. A steady stream of interrupts at the wrong rate is a good reason to check the clock selection.
+
+## Link the firmware and produce the download image
+
+We now have code in several files and references to symbols like `stack_top` that none of them define. The linker script assigns addresses to the code and data and supplies those missing symbols.
+
+Here's a simplified linker script for a program that runs entirely in RAM.
+
+```text
+ENTRY(_start)
+MEMORY { ram (rwx) : ORIGIN = APP_BASE, LENGTH = APP_CAPACITY }
+
+SECTIONS {
+    .text : {
+        KEEP(*(.text.reset))
+        *(.text.start)
+        KEEP(*(.text.vectors))
+        *(.text .text.*)
+    } > ram
+    .rodata : { *(.rodata .rodata.*) } > ram
+    .data   : { *(.data .data.*) } > ram
+    .bss (NOLOAD) : {
+        bss_begin = .;
+        *(.bss .bss.*) *(COMMON)
+        bss_end = .;
+    } > ram
+    stack_top = ORIGIN(ram) + LENGTH(ram);
+    ASSERT(bss_end <= stack_top - STACK_RESERVE, "RAM overflow")
+}
+```
+
+The first star in `*(.text.reset)` means “from any input object.” The order puts the reset jump ahead of startup code. `KEEP` preserves sections that hardware can enter even if the linker finds no ordinary call to them. The dot in `bss_begin = .` records the current address.
+
+At this point the build and the download meet. In this design the host also generates a short program called a **jump stub**. It synchronizes instruction fetching before jumping to the reset vector.
+
+```text
+Build host                                  Download host
+
+vectors.S  startup.S  traps.S  clock.c  app.c
+    │          │         │       │
+    └──── assemble and compile ──┘
+                  │
+              object files
+                  │
+layout.ld ───► linker
+                  │
+             firmware.elf ── reset symbol ──► generate jump stub
+                  │                                  │
+           extract load image                        │
+                  │                                  │
+             firmware.bin                       stub bytes
+                  │                                  │
+                  └────────── write both to RAM ─────┘
+                                      │
+                           start CPU at the stub
+                                      │
+                     fence.i → reset vector → _start
+                                      │
+                     runtime → traps → clocks → main
+```
+
+The build might look like this, with the memory constants supplied by the build configuration.
+
+```python
+objects = assemble(["vectors.S", "startup.S", "traps.S"])
+objects += compile(["clock.c", "app.c"])
+elf = link(objects, script="layout.ld", defines=memory_constants,
+           standard_startup=False, discard_unused_sections=True,
+           map_file="firmware.map")
+image = extract_flat_binary(elf)
+manifest = {
+    "load_at": lowest_load_address(elf),
+    "jump_to": symbol(elf, "reset_vector"),
+    "reserved": runtime_regions(elf, memory_constants)
+}
+save(image, manifest)
+```
+
+An ELF file carries addresses, an entry point and, before stripping, symbols. A flat binary is just bytes. Our loader keeps a small manifest so it can answer three different questions.
+
+| Question | Answer in this example |
+|---|---|
+| Where does byte zero of the image go? | The lowest address of the extracted loadable contents |
+| Where would a loader honoring the ELF entry start? | `_start`, from `ENTRY(_start)` |
+| Where does the CPU actually begin this download? | The stub, which jumps to `reset_vector`, which jumps to `_start` |
+
+The reset jump and ELF entry can lead to the same startup code by different routes. A raw download tool has to choose that route explicitly.
+
+## Download the image and set the boot address
+
+The stub takes 16 bytes. Could we just append it to the image? Consider our two globals. The file carries the initial value of `report_every`, but `ticks` occupies RAM even though its zero value needs no space in the file.
+
+Now try placing the stub at `align_up(load_at + file_size, alignment)`. You might have just put executable code over live runtime storage. Alignment tells you where a boundary falls. It says nothing about who owns the bytes.
+
+We'll reserve a separate executable scratch range for the stub. Here's the complete host-side handoff for this design.
+
+```python
+hold_cpu()
+image, info = read_build_outputs()
+stub = make_stub(info.jump_to)
+slot = aligned_start(reserved_executable_scratch)
+require(fits(slot, stub, reserved_executable_scratch))
+require(disjoint(range_of(slot, stub), info.reserved))
+require(valid_image_and_entry(image, info))
+
+write_memory(info.load_at, image)
+write_memory(slot, stub)
+wait_for_transfers_to_finish()
+make_external_writes_visible_to_cpu()
+ensure_first_fetch_is_fresh(slot)
+set_initial_pc(slot)
+release_cpu()
+```
+
+Those last operations depend on the platform. A download interface may acknowledge a transfer before all writes have reached memory. A CPU may also have cached code at the stub address from a previous run. The boot protocol needs a way to fetch the stub reliably, such as a documented reset guarantee or a coherent loading mechanism. **The stub cannot fix a stale copy of its own first instruction before it runs.**
+
+### What the CPU executes first
+
+For an aligned address that fits in 32 bits, the host can generate the stub directly.
+
+```python
+def make_stub(target):
+    low = sign_extend(target & 0xfff, bits=12)
+    high = ((target - low) >> 12) & 0xfffff
+    return encode_four_32_bit_instructions([
+        LUI(a0, high),
+        ADDI(a0, a0, low),
+        FENCE_I(),
+        JALR(ra, a0, 0)
+    ])
+```
+
+`lui` places 20 bits above 12 zero bits. `addi` supplies the signed remainder. Try three offsets from a fictional page boundary `P`, a multiple of 4096.
+
+| Target | Value after `lui` | What `addi` adds |
+|---|---|---|
+| `P` | `P` | 0 |
+| `P + 36` | `P` | 36 |
+| `P + 4092` | `P + 4096` | −4 |
+
+That last row explains why simply splitting the address into two unsigned pieces fails. The largest positive 12-bit signed immediate is 2047. To land four bytes before the next page, start at the next page and step back four bytes.
+
+For the first row, `addi a0, a0, 0` changes nothing. We could omit it. Keeping it gives the host a fixed 16-byte template for every entry address.
+
+Now imagine replacing version A of a program with version B at the same address. A debugger reads B from RAM, but the CPU may still have instructions from A ready to execute. Once the new bytes are visible to the executing core, [RISC-V's instruction fence](https://docs.riscv.org/reference/isa/unpriv/zifencei.html) synchronizes subsequent instruction fetches on that core. The implementation decides how much cached or prefetched state to discard. Other cores need their own synchronization.
+
+Finally, `jalr ra, 0(a0)` transfers control and saves the address following the stub in `ra`. There's no useful continuation there. Startup must handle a return from `main` itself. A one-way stub could equally use `jalr zero, 0(a0)` to discard the link.
+
+This explains why searching the firmware disassembly for this particular `fence.i` comes up empty. The loader generated it after the link. To see it, disassemble memory at the initial PC before releasing the CPU.
+
+## Verify the first second
 
 If I had a debugger and one boot to trace, I'd stop at four places.
 
@@ -301,6 +355,8 @@ If I had a debugger and one boot to trace, I'd stop at four places.
 3. **At startup**, compare `sp` with `stack_top`. After clearing BSS, inspect a zero-initialized variable. Check the trap table address and mode in `mtvec`.
 4. **Before main**, read both the PLL lock flag and the selected CPU clock source. If timing is still wrong, check the output divider against an independent time reference.
 
-The first stop resolves the original mystery. The firmware disassembly was complete. The first four instructions came from the download tool.
+Finally, break at `main` and check that `report_every` is 1000. Interrupts are already enabled, so `ticks` may have advanced. To catch its initial zero, stop just after the BSS clear instead.
+
+Resume without single-stepping and compare successive reports against an independent clock. If `ticks` never changes, inspect the timer pending flag, interrupt enables and vector slot 7. If it advances but reports come every two seconds, check whether the timer is receiving half the frequency you assumed. If reports arrive roughly a second apart and the count advances by about 1000, you've exercised the whole path from the loader through the interrupt return to the application.
 
 Once startup hands control to the application, the trap table stays in use. [Tracing a heap request through ecall and mret]({{ '/riscv-ecall/' | relative_url }}) follows what happens when the running program deliberately takes a synchronous exception.
