@@ -44,58 +44,74 @@ The timer handler will increment `ticks`. The main loop reads it once per iterat
 
 Here `report` writes the sample to a log. `wait_for_interrupt` is a small wrapper around `wfi`, a hint that the core can idle. A wakeup alone proves nothing about elapsed time, so the loop always checks the counter again. If a tick arrives between the read and the wait, the next periodic interrupt wakes the loop. That race alone can delay a report by one tick. Slow logging can delay it further.
 
-## The full call stack from boot to the first report
+## From C to a RISC-V interrupt and back
 
-Look at `app.c` again. You can see who calls `report`, but who calls `main`? And if `main` never calls the timer handler, how does `ticks` change while the loop is waiting?
+Suppose `ticks` is 41. The CPU has just loaded it into `now` when the next timer deadline arrives. By the time C evaluates `now - last`, will `now` be 41 or 42?
 
-Let's trace one run. Read the tree from top to bottom. Indentation shows who calls whom. Siblings run in sequence, so a function can return long before the next one starts.
-
-```text
-Host loads the image and starts the core
-  ↓
-Download stub        synchronize instruction fetches, jump to reset_vector
-  ↓
-reset_vector         jump to _start
-  ↓
-_start               set up the stack, clear .bss, install the trap table
-├── platform_init()
-│   ├── configure_clocks()
-│   │   └── start the PLL, wait for lock, switch the CPU clock
-│   ├── initialize_report_output()
-│   └── start_machine_timer()
-│       └── set the first deadline and enable timer interrupts
-│   ↩ returns to _start
-└── main()           repeat forever
-    ├── read ticks and compare it with last
-    ├── report(now)                 only when 1000 ticks have elapsed
-    └── wait_for_interrupt()        idle until the next wakeup
-```
-
-That's the whole path over time. A debugger's **call stack** is a snapshot of just the calls still active at one instant. The host runs separately. The two jumps above `_start` leave no stack frames, and `_start` itself sets up the stack without allocating a frame of its own.
-
-Suppose the first deadline arrives while the core is waiting. The CPU saves a resume address in a register called `mepc` and transfers control to slot 7 of the machine trap table. The jump in that slot leads to an assembly routine, `timer_entry`. Here's what is active while the handler updates the counter, with the newest context at the top.
+Read down the diagram. The left column shows who controls each step. We'll use the register names from the test build later in this article. The timer is already armed and interrupts are enabled.
 
 ```text
-                 timer_tick()             updates ticks, sets next deadline
-                      ↑ ordinary call
-                 timer_entry              saves interrupted registers on stack
-                      ↑ hardware interrupt
-                 wait_for_interrupt()     suspended at the wakeup
-                      ↑ ordinary call
-                 main()                   its local state is still live
-                      ↑ ordinary call
-                 _start                   called main after platform_init returned
+Application C   main() in app.c
+                uint32_t now = ticks;       s0 ← 41
+                   │
+Timer           mtime reaches mtimecmp
+                   │ machine timer interrupt pending
+                   ▼
+RISC-V CPU      Take interrupt between instructions
+                mcause ← interrupt flag | 7
+                mepc   ← PC of next instruction in main
+                PC     ← mtvec base + 4 × 7
+                   │
+                   ▼
+Assembly        trap_table, slot 7 in vectors.S
+                j timer_entry
+                   │
+                   ▼
+Assembly        timer_entry in traps.S
+                Allocate a trap frame on the stack
+                Save registers, including interrupted ra
+                   │
+                   ├──► call timer_tick
+                   │
+C handler       │    timer_tick() in platform.c
+                │    Check the deadline
+                │    Set the next mtimecmp
+                │    Update ticks in RAM       41 → 42
+                ◄─── ret via ra
+                   │
+Assembly        Restore interrupted registers and sp
+                Leave mepc unchanged
+                mret
+                   │
+                   ▼
+RISC-V CPU      PC ← mepc, restore interrupt enable state
+                   │
+                   ▼
+Application C   Resume main at the load of report_every
+                if (now - last >= report_every)
+                    now is still 41, ticks in RAM is 42
 ```
 
-The hardware interrupt explains the missing call in `app.c`. When `timer_tick` returns, `timer_entry` restores the saved registers and executes `mret`, the machine-mode trap return instruction. Execution resumes at the saved PC. The wait routine can now return to the loop.
+There are **two return addresses** in this trip. The assembly instruction `call timer_tick` writes its return address to `ra`. The C handler uses `ret` to get back to the assembly wrapper. The CPU saved a different address in `mepc` when it took the interrupt. The wrapper uses `mret` to get back to `main`.
 
-Assume each deadline is serviced on time. At the first wakeup, `now - last` is 1, so the loop waits again. At the thousandth, it's 1000. The active call chain is now `_start → main → report`. The wait routine and timer handler have both returned. If the next tick arrives during logging, the interrupted function in the diagram will be `report` instead.
+Here's the logical stack while the C handler is running. In this example the wrapper uses the interrupted program's stack.
 
-These are logical call chains. A compiler can inline a function or keep its return address in a register. The actual bytes on the stack depend on the generated instructions. We'll inspect them after linking.
+```text
+Most recent    timer_tick()       C handler, returns into timer_entry
+               timer_entry        assembly trap frame, resumes via mepc
+               main()             suspended with now = 41
+Oldest         _start             startup routine that called main
+```
 
-## How does the CPU reach the caller of main?
+The CPU records trap state in special registers. The assembly wrapper makes room on the stack and saves the integer registers that the call could overwrite. In our build `now` lives in `s0`, which the C calling convention requires the handler to preserve. Updating `ticks` changes memory. It doesn't reach back and change the value `main` already loaded. The next iteration reads the counter again.
 
-On a hosted system, runtime startup code normally calls `main`. In this freestanding build we omit the standard startup files, so **we have to write the caller**. Let's work backwards through the first three steps of the diagram.
+If you've followed [the allocator's trip through ecall]({{ '/riscv-ecall/' | relative_url }}), there's one important difference. That handler advanced `mepc` past the instruction that requested the service. Here no instruction requested the interrupt. **Adding four to `mepc` would skip an instruction in the interrupted program.**
+
+## Who set up the interrupt before main?
+
+The trace assumes a working stack, a trap table at the address held in `mtvec` and a timer programmed with a deadline. Look back at `app.c`. It sets up none of them. Who made those conditions true before the first loop iteration?
+
+On a hosted system, runtime startup code normally calls `main`. In this freestanding build we omit the standard startup files, so **we have to write the caller**. We'll call it `_start`.
 
 Why can't the host simply start the CPU at `main`? Even the first instruction of a compiled function can use the stack. The compiler also assumes that `ticks` is already zero and `report_every` already contains 1000. And the loop has no way to count time until someone arms the timer. Establishing those conditions is the job of `_start` and the routines it calls.
 
@@ -656,5 +672,3 @@ For the timing run, reset and reload. Halting the core can leave the timebase ru
 | Reports arrive roughly a second apart but the CPU seems slow | Check the selected CPU source and divider. Correct timer intervals alone cannot prove that the PLL switch succeeded. |
 
 The first report depends on two control paths meeting at `ticks`. The startup path reached `main` with valid memory. The interrupt path updated the counter and returned to the loop. That gives us a way to test the firmware one boundary at a time.
-
-Once startup hands control to the application, the trap table stays in use. [Tracing a heap request through ecall and mret]({{ '/riscv-ecall/' | relative_url }}) follows what happens when the running program deliberately takes a synchronous exception.
