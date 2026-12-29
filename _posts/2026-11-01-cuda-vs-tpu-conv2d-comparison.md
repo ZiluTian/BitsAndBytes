@@ -8,11 +8,7 @@ description: "Same ATen funnel, two roads at the convolution dispatch: in-tree C
 
 # How `conv2d` is lowered: GPU (cuDNN) vs TPU (TorchTPU/XLA), side by side
 
-> The GPU trace follows PyTorch → cuDNN at `pytorch/pytorch` revision `cb9eb4b`. For the TPU trace, see
-> [torchtpu-conv2d-lowering.md]({{ site.baseurl }}/torchtpu-conv2d-lowering/) (TorchTPU → XLA,
-> verified against `google-pytorch/torch_tpu` @ `main` and `openxla/xla` @ `main`,
-> 2026-11-01). Line numbers refer to those revisions; symbol names and file paths
-> are the stable anchors.
+> The GPU trace follows PyTorch → cuDNN at `pytorch/pytorch` revision `cb9eb4b`. The TPU trace follows TorchTPU → XLA on the `main` branches of `google-pytorch/torch_tpu` and `openxla/xla` as of 2026-11-01. Use symbol names and file paths if line numbers have shifted.
 
 ---
 
@@ -119,7 +115,7 @@ preparation, StableHLO emission, cache keying, PjRT plumbing.
   which you can print (`--xla_dump_hlo_as_text`), fingerprint (the 192-bit
   cache key *is* a fingerprint of it), and diff. Your forward conv is literally
   the five-line `stablehlo.convert ×2 / convolution / broadcast_in_dim / add`
-  module shown in the [TPU doc]({{ site.baseurl }}/torchtpu-conv2d-lowering/).
+  module.
 
 Consequence: on the TPU road, *the program is the artifact*; on the GPU road,
 *the data layout + algo number* are the artifacts.
@@ -409,7 +405,7 @@ A few points where the two roads are structurally the same:
 
 ## Source anchors for this comparison
 
-See the [TPU source index]({{ site.baseurl }}/torchtpu-conv2d-lowering/#source-index) for the full TPU trace. The table below links directly to both implementations.
+The table below links directly to both implementations.
 
 | Concern | GPU (`pytorch/pytorch` @ `cb9eb4b`) | TPU (`google-pytorch/torch_tpu` @ `main`) |
 |---|---|---|
