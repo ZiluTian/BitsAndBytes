@@ -10,11 +10,18 @@ description: "Build a timer-driven RISC-V program from reset to main. Set up RAM
 
 What has to work before a bare-metal C program can count one second? Let's write a program that increments a counter every millisecond and reports it once a second. It's small enough to follow all the way from the first instruction to the first timer interrupt.
 
-We'll use a fictional single-core, 32-bit RISC-V system running in machine mode. It has executable RAM, a timer, a programmable clock and a host that can set the initial program counter. Memory locations are symbolic. The snippets mix assembly with pseudocode so we can follow the design without a particular board or toolchain.
+We'll work backwards from the C loop to the first instruction it depends on, then follow the bytes forward through the build and download. We'll use a single RV32 core in machine mode, with executable RAM, a fixed-frequency machine timer and a programmable CPU clock. The host can choose where the core starts fetching instructions. These are assumptions about our example system. RISC-V leaves the boot location and much of the clock hardware to the platform.
+
+The C and assembly excerpts show the interfaces between files. Driver operations and build steps use pseudocode. All addresses are symbolic.
 
 ## Start with the application
 
 ```c
+// app.c
+#include <stdint.h>
+extern void report(uint32_t value);
+extern void wait_for_interrupt(void);
+
 volatile uint32_t ticks;                 // .bss
 volatile uint32_t report_every = 1000;   // .data
 
@@ -31,13 +38,30 @@ void main(void) {
 }
 ```
 
+The two comments name sections, groups of bytes that the linker arranges in memory. In this build `.data` carries an initial value in the download. The image reserves space for `.bss` in RAM and startup clears it.
+
 The timer handler will increment `ticks`. The main loop reads it once per iteration so the comparison and the report use the same sample. Here we assume naturally aligned, single-word accesses and one writer. `volatile` makes the compiler perform the reads. It doesn't make a multi-instruction update atomic.
 
-Before this loop can work, `ticks` must start at zero, `report_every` must contain 1000, and the processor must know where to go when the timer fires. We also need to know how many timer cycles make a millisecond. Let's set up each piece.
+Here `report` writes the sample to a log. `wait_for_interrupt` is a small wrapper around `wfi`, a hint that the core can idle. A wakeup alone proves nothing about elapsed time, so the loop always checks the counter again. If a tick arrives between the read and the wait, the next periodic interrupt wakes the loop. That race alone can delay a report by one tick. Slow logging can delay it further.
 
-## Enter through the reset vector
+## Who calls main?
 
-Suppose the assembler sees `j _start` in one file and the label `_start:` in another. It can identify the destination by name, but the distance between those instructions depends on where the linker puts the files' code.
+Imagine compiling just `app.c`. The compiler emits a function named `main`. Which instruction calls it? Look through the source and you'll find no caller. On a hosted system, runtime startup code normally makes that call. In this freestanding build we omit the standard startup files, so **we have to write the caller**.
+
+Why can't the host simply start the CPU at `main`? Even the first instruction of a compiled function can use the stack. The compiler also assumes that `ticks` is already zero and `report_every` already contains 1000. And the loop has no way to count time until someone arms the timer. Let's give the routine that establishes those conditions a conventional name, `_start`.
+
+There's still one decision to make. How does execution reach `_start`? The CPU fetches an instruction from the address in its program counter (PC). It has no way to look up a C or assembly symbol. For this example, we promise the download tool that the first instruction of the application image will always be a valid entry point. We want to keep that promise even if we later put a trap table or other code ahead of the startup routine.
+
+We reserve the first slot for a jump and name its address `reset_vector`. **We write `j _start` ourselves** in `vectors.S`. It transfers control without saving a return address. If the loader could always enter `_start` directly, we could omit this jump.
+
+```text
+Host starts the CPU at a short download stub (explained below)
+    → stub jumps to the first instruction of the application
+    → reset_vector executes j _start
+    → _start prepares the runtime and calls main
+```
+
+In this download path, `reset_vector` is our name for the firmware entry. The platform's actual reset PC can point elsewhere. The assembly below shows both ends of the jump.
 
 ```asm
 # vectors.S
@@ -50,43 +74,59 @@ reset_vector:
 .section .text.start, "ax"
 .global _start
 _start:
-    la sp, stack_top
+    csrci mstatus, 8       # clear MIE, the global interrupt enable
+    csrw  mie, zero        # mask individual machine interrupts
+    la    sp, stack_top    # load an address, then continue below
 ```
 
 `.section` groups bytes for the linker. `.global` makes a symbol visible across object files. Here startup defines and exports `_start`. The reference in vectors can remain undefined until link time. Writing `.global _start` there too is optional. You can see the difference with `nm` — look for `U` in the referring object and `T` in the object defining the code.
 
 ## Prepare the C runtime
 
-Once the reset jump reaches `_start`, the CPU needs a stack and a place to send traps. Here's one possible startup sequence. The early steps run in assembly before ordinary C functions can rely on initialized memory.
+The stack is scratch space for function calls, saved registers and local variables. Our stack grows down from the top of RAM. The instruction `la sp, stack_top` loads that starting address into the stack pointer. We'll give `stack_top` a value in the linker script. For clarity we use an integer-only build with no thread-local storage, small-data addressing or linker relaxation. A build that relies on a global pointer must initialize it before code uses it.
 
-```python
-disable_interrupts()
-sp = stack_top
-initialize_abi_registers()
-install_early_trap_handler()
-# Initialized data already arrived at its runtime address in RAM.
-zero_bytes(bss_begin, bss_end)
-set_mtvec(trap_table, mode=VECTORED)
-configure_clocks()
-initialize_devices_and_clear_pending_interrupts()
-run_constructors()
-configure_periodic_timer(period_us=1000)
-clear_pending_timer_interrupt()
-enable_machine_timer_and_global_interrupts()
-call_main()
-halt_if_main_returns()
+Here's the rest of `_start`. The two calls go to C functions. Watch where the first call occurs relative to the clearing loop.
+
+```asm
+    # startup.S, continued
+    la    t0, bss_begin
+    la    t1, bss_end
+1:  bgeu  t0, t1, 2f
+    sb    zero, 0(t0)
+    addi  t0, t0, 1
+    j     1b
+2:  la    t0, trap_table
+    ori   t0, t0, 1        # mtvec mode 1, vectored
+    csrw  mtvec, t0
+    call  platform_init
+    call  main
+3:  j     3b               # stop here if main returns
 ```
 
-The linker supplies `stack_top`, `bss_begin` and `bss_end`. Loading the address of `stack_top` sets the stack pointer. Reading a word from that address would be a very different operation. On a system that stores initialized data in read-only memory, startup would also copy `.data` to RAM.
+`1b` means the nearest label 1 going backwards. `2f` means the next label 2 going forwards. The loop stores zero in each byte of the half-open range `[bss_begin, bss_end)`. It also handles an empty range. We assume the early instructions and RAM accesses are valid. Masking interrupts cannot prevent a synchronous fault before we install the trap table.
 
-In our program the loader supplies the bytes for `report_every`, while the zeroing loop initializes `ticks`. A warm restart is a useful test here. If RAM retains the previous count, skipping that loop can make the first report arrive immediately.
+The platform initialization routine has three jobs, in this order.
+
+```python
+def platform_init():
+    configure_clocks()
+    initialize_report_output()
+    start_machine_timer()
+```
+
+The last step enables interrupts. A handler may therefore run before the first instruction of `main`. By then both globals must already be usable.
+
+The linker defines the two BSS boundaries around `ticks`. Here the host loads `report_every` directly into RAM. A design with initial values stored in ROM would need a copy step before calling C. A warm restart is a useful test here. If RAM retains the previous count, skipping that loop can make the first report arrive immediately.
 
 ## Route the timer interrupt
 
-Now look at the beginning of a separate, suitably aligned machine trap table.
+The reset jump gets us to startup once. The timer needs a second way into our code every millisecond. When a machine interrupt is taken, the CPU saves a resume address in `mepc`, records the reason in `mcause` and uses the machine trap-vector register `mtvec` to choose the next PC.
+
+That's why startup loaded `trap_table` into `t0` and set bit zero before writing `mtvec`. The timer interrupt has cause number 7. We assume vectored mode is supported and the linker aligns the table to the platform's required boundary. Its low two address bits are zero, leaving room for the mode. The table lives in `vectors.S` and exports its address to `startup.S`.
 
 ```asm
 .section .text.vectors, "ax"
+.global trap_table
 .option push
 .option norvc
 trap_table:
@@ -111,28 +151,66 @@ An interrupt can arrive while unrelated code is running. A **synchronous excepti
 | Machine software interrupt, cause 3 | `base + 12` |
 | Breakpoint exception, cause 3 | `base` |
 
-Suppose that software interrupt reaches slot 3. The CPU executes `ebreak`. Depending on debug configuration, it may enter debug mode or raise a breakpoint exception. In the second case, the CPU lands at the base and jumps to `exception_entry`. A debugger may now show a breakpoint even though an interrupt started the whole sequence.
+Only the timer will be enabled in our application. As a diagnostic thought experiment, suppose someone also enables software interrupts and one reaches slot 3. The CPU executes `ebreak`. Depending on debug configuration, it may enter debug mode or raise a breakpoint exception. In the second case, the CPU lands at the base and jumps to `exception_entry`. A debugger may now show a breakpoint even though an interrupt started the whole sequence.
 
 There's a cost. The second trap can overwrite the original cause and saved program counter in `mcause` and `mepc`. A jump to a shared diagnostic handler can preserve those clues before anything else traps. And if a slot has a real service routine, jump directly to it. A comment naming an interrupt doesn't define a handler.
 
 You may also see breakpoints **between** the reset jump and the trap table. Check where `mtvec` actually points before counting slots. Bytes before that base can simply be padding. The reset jump skips them.
 
-What goes at `timer_entry`? An interrupt can arrive halfway through a calculation, so the handler has to preserve the registers it changes. A typical assembly wrapper saves the interrupted context before calling C.
+### From slot 7 to the counter
+
+Slot 7 contains a jump, so we still need a destination. In `traps.S` we export `timer_entry` and `exception_entry` with `.global`. Their bodies have different return rules.
 
 ```python
+exception_entry:
+    capture_fault_and_halt(mcause, mepc, mtval)
+
 timer_entry:
-    save_interrupted_registers()
-    acknowledge_and_schedule_next_tick()
-    ticks = ticks + 1
+    save_interrupted_registers_on_aligned_stack()
+    call timer_tick()
     restore_interrupted_registers()
     mret()
 ```
 
-The timer driver must clear the condition that raised the interrupt. Otherwise the CPU can immediately re-enter the handler. For an ordinary timer interrupt, leave the saved return PC alone. `mret` uses it to resume the interrupted program.
+An ordinary C caller expects some registers to change across a call. Interrupted code never agreed to that. The wrapper must preserve every register it or its callees can clobber, including the interrupted return address. We assume no nested interrupts. Leave `mepc` alone so `mret` resumes the interrupted code.
 
-## Choose a clock for the timer
+### Make one tick mean one millisecond
 
-How can the CPU run `configure_clocks()` before we have configured its clock? The CPU must have a working clock to run that function. In this example it starts on a stable reference source and switches later.
+The [RISC-V machine timer](https://docs.riscv.org/reference/isa/priv/machine.html) gives us a free-running counter, `mtime`, and a comparison value, `mtimecmp`. Once the counter reaches or passes the comparison value, a timer interrupt becomes pending. To request another interrupt, set the comparison to a future deadline.
+
+Suppose the platform reports a constant timer frequency of 2 MHz. That's 2,000 counts per millisecond. We'll store the next deadline in a 64-bit variable shared by the setup routine and handler. The example assumes the counter won't wrap during the run.
+
+```python
+def start_machine_timer():
+    global period, deadline
+    hz = platform_timebase_hz()
+    require(hz >= 1000 and hz % 1000 == 0)
+    period = hz // 1000
+    deadline = read_mtime() + period
+    write_mtimecmp(deadline)
+    enable_bit(mie, MTIE)       # allow the machine timer source
+    enable_bit(mstatus, MIE)    # allow machine interrupts globally
+
+def timer_tick():
+    global deadline, ticks
+    now = read_mtime()
+    if now < deadline:
+        return                  # old pending signal still visible
+    elapsed = 1 + (now - deadline) // period
+    deadline += elapsed * period
+    write_mtimecmp(deadline)
+    ticks = (ticks + elapsed) % (2 ** 32)
+```
+
+Why advance the old deadline? Imagine the first deadline is count 2,000 and the handler runs at 6,500. Three deadlines have passed. We add three to `ticks` and arm count 8,000. Scheduling from the instant we handled the interrupt would move the next deadline to 8,500. Repeating that mistake accumulates drift.
+
+The pending signal can take time to fall after the compare write. The early return handles a repeated interrupt without inventing another millisecond. Both timer registers are 64 bits even on RV32. The read and write helpers must use the platform's safe access sequence. For example, a split read can retry if the high word changes between two reads surrounding the low word.
+
+## Why configure a PLL if the timer already works?
+
+The timebase determines **when** a tick is due. The CPU clock determines how much work the core can do between ticks. At 10 MHz there's a budget of 10,000 CPU cycles per millisecond. At 60 MHz there are 60,000. Neither changes the 2,000 timer counts in our example.
+
+The CPU starts on a stable reference clock. It can run `configure_clocks()` at that speed before switching to a faster source. A system with enough processing time at the reference frequency could skip this step.
 
 A phase-locked loop (PLL) uses a local oscillator powered by the chip's supply. The reference provides timing. The trick that makes multiplication possible is to **divide the signal on the way back**.
 
@@ -185,18 +263,9 @@ def configure_clocks():
 
 The delay lets the circuit settle. The flag tells us the detector's verdict. A third check confirms the clock selector actually switched. A locked PLL can be running perfectly while the CPU continues on the slow reference.
 
-There's a small trap in the timeout. If the timer runs from the very PLL we're waiting for, a failed PLL can freeze the timeout too. That's why the example uses an independent time source.
+Here `independent_timer` can read the same fixed-rate `mtime` counter before we enable its interrupt. Reading time and requesting an interrupt are separate operations. If the timeout depended on the PLL being configured, a failure could freeze the timeout itself.
 
-Suppose our timer takes the 60 MHz CPU clock through a divide-by-six prescaler. That gives us 10 million timer cycles per second, or 10,000 per millisecond.
-
-```python
-timer_hz = selected_source_hz / prescaler
-period_cycles = timer_hz / 1000
-require(period_cycles_is_exact_and_representable())
-program_periodic_timer(period_cycles)
-```
-
-If the CPU switches clocks while the timer stays on its original source, use the timer's actual input frequency in that calculation. A steady stream of interrupts at the wrong rate is a good reason to check the clock selection.
+Once the switch completes, `platform_init` sets up the reporting device at the new peripheral frequency and arms the timer. That accounts for every call on the path to `main`. We still owe the assembler concrete addresses for the stack, the trap table and the jump at the start of this article.
 
 ## Link the firmware and produce the download image
 
@@ -212,6 +281,7 @@ SECTIONS {
     .text : {
         KEEP(*(.text.reset))
         *(.text.start)
+        . = ALIGN(VECTOR_ALIGN);
         KEEP(*(.text.vectors))
         *(.text .text.*)
     } > ram
@@ -223,20 +293,39 @@ SECTIONS {
         bss_end = .;
     } > ram
     stack_top = ORIGIN(ram) + LENGTH(ram);
+    ASSERT(reset_vector == ORIGIN(ram), "unexpected entry location")
+    ASSERT(stack_top % 16 == 0, "unaligned stack")
     ASSERT(bss_end <= stack_top - STACK_RESERVE, "RAM overflow")
 }
 ```
 
 The first star in `*(.text.reset)` means “from any input object.” The order puts the reset jump ahead of startup code. `KEEP` preserves sections that hardware can enter even if the linker finds no ordinary call to them. The dot in `bss_begin = .` records the current address.
 
-At this point the build and the download meet. In this design the host also generates a short program called a **jump stub**. It synchronizes instruction fetching before jumping to the reset vector.
+The first assertion checks the promise we made to the loader. The second checks stack alignment at the first C call. The last reserves space for the descending stack, including the interrupt frame. It cannot detect a stack that grows beyond our estimate at runtime. We assume aligned RAM and a power-of-two `VECTOR_ALIGN` satisfying the platform's `mtvec` requirements.
+
+The linker can now resolve the jump. If the reset instruction is at address `R` and startup begins at `S`, it encodes the relative offset `S − R` in `j _start`. The linker checks that the displacement fits. The jump reads no symbol names at runtime.
+
+You can check both jumps without running the firmware. In a test link of the snippets above with placeholder drivers, the disassembly reduced to these relative positions.
+
+```text
+reset_vector + 0     j _start          # _start followed four bytes later
+trap_table   + 0     j exception_entry
+trap_table   + 28    j timer_entry
+```
+
+The first distance can change when the layout changes. The jump to the timer handler must always start 28 bytes from the table base in this mode. Inspect your own ELF with `objdump -d` from the target toolchain and compare the labels with the link map.
+
+## From the build host to the first instruction
+
+We can finally answer the question we set aside at the reset vector. How does the loader get the CPU to execute that first jump? If we replace a previously executed image in RAM, the core might still have old instructions cached. Our loader holds the CPU while writing the new image and also generates a short program called a **jump stub**. The stub synchronizes instruction fetching before jumping to the reset vector.
 
 ```text
 Build host                                  Download host
 
-vectors.S  startup.S  traps.S  clock.c  app.c
-    │          │         │       │
-    └──── assemble and compile ──┘
+vectors.S  startup.S  traps.S
+platform.c  clock.c  app.c
+                  │
+          assemble and compile
                   │
               object files
                   │
@@ -257,11 +346,11 @@ layout.ld ───► linker
                      runtime → traps → clocks → main
 ```
 
-The build might look like this, with the memory constants supplied by the build configuration.
+In the build below, `platform.c` contains the timer and reporting drivers, including `platform_init`. The build configuration supplies the memory constants. We keep the ELF and map for debugging.
 
 ```python
 objects = assemble(["vectors.S", "startup.S", "traps.S"])
-objects += compile(["clock.c", "app.c"])
+objects += compile(["platform.c", "clock.c", "app.c"])
 elf = link(objects, script="layout.ld", defines=memory_constants,
            standard_startup=False, discard_unused_sections=True,
            map_file="firmware.map")
@@ -348,15 +437,24 @@ This explains why searching the firmware disassembly for this particular `fence.
 
 ## Verify the first second
 
-If I had a debugger and one boot to trace, I'd stop at four places.
+Use one boot to verify the control flow and a fresh uninterrupted run to measure timing. On the first boot, stop at four boundaries.
 
 1. **Before release**, read the configured initial PC and disassemble four instructions there. Compare the bytes with the host's generated stub.
 2. **At the indirect jump**, compare `a0` with `reset_vector` in the link map. Check the ELF entry separately with `readelf -h`.
-3. **At startup**, compare `sp` with `stack_top`. After clearing BSS, inspect a zero-initialized variable. Check the trap table address and mode in `mtvec`.
+3. **At startup**, step through the reset jump and stop just after loading `sp`. Compare it with `stack_top`. After clearing BSS, inspect a zero-initialized variable. Check the trap table address and mode in `mtvec`.
 4. **Before main**, read both the PLL lock flag and the selected CPU clock source. If timing is still wrong, check the output divider against an independent time reference.
 
 Finally, break at `main` and check that `report_every` is 1000. Interrupts are already enabled, so `ticks` may have advanced. To catch its initial zero, stop just after the BSS clear instead.
 
-Resume without single-stepping and compare successive reports against an independent clock. If `ticks` never changes, inspect the timer pending flag, interrupt enables and vector slot 7. If it advances but reports come every two seconds, check whether the timer is receiving half the frequency you assumed. If reports arrive roughly a second apart and the count advances by about 1000, you've exercised the whole path from the loader through the interrupt return to the application.
+For the timing run, reset and reload. Halting the core can leave the timebase running, so a long debugging pause can cause a perfectly correct handler to account for thousands of ticks at once. Compare several reports against an independent clock.
+
+| Observation | What to check first |
+|---|---|
+| No reports and `ticks` stays zero | Check whether `mtime` advances past `mtimecmp`, then inspect the pending bit, both enables and slot 7. |
+| `ticks` advances but nothing prints | Inspect `report_every` and the output device's clock and initialization. |
+| Counts advance by 1000 every two seconds | Compare the assumed timebase frequency with the measured rate of `mtime`. |
+| Reports arrive roughly a second apart but the CPU seems slow | Check the selected CPU source and divider. Correct timer intervals alone cannot prove that the PLL switch succeeded. |
+
+The first report depends on two control paths meeting at `ticks`. The startup path reached `main` with valid memory. The interrupt path updated the counter and returned to the loop. That gives us a way to test the firmware one boundary at a time.
 
 Once startup hands control to the application, the trap table stays in use. [Tracing a heap request through ecall and mret]({{ '/riscv-ecall/' | relative_url }}) follows what happens when the running program deliberately takes a synchronous exception.
