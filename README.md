@@ -9,6 +9,7 @@ and source-level code traces.
 
 | Doc | What it covers |
 |---|---|
+| [From ecall to mret — Tracing a RISC-V Heap Request](_posts/2026-12-29-riscv-ecall.md) | Trace a bare-metal heap query through `ecall` and `mret`, including a register restore bug that successful growth can hide. |
 | [Earley vs LALR(1), in pseudocode](_posts/2026-12-10-lark-earley-vs-lalr.md) | What Lark's *default* parser actually is (Earley — there is no "LARK" algorithm): chart-parser pseudocode (items, predict/scan/complete, SPPF, dynamic lexer) vs the table-driven LALR(1) machine (LR(0) automaton → core merging → lookahead propagation → shift/reduce loop), the ambiguous grammar that separates them, plus a Quartz field note: switching the CSP qconfig solver's JSON grammars from Earley to LALR(1) — ~35–40× per parse, byte-identical output, `resolve_qfo` median 5.2 s → 0.3 s, cw tuner run ~10.6 min → ~35 s. |
 | [When an LLM calls a tool, who actually waits?](_posts/2026-11-22-how-llm-tool-calling-works.md) | Trace a weather query across two model requests: next-token logits, grammar masks, application dispatch, and which latency belongs to the tool. |
 | [How `conv2d` is lowered on Google TPU](_posts/2026-11-01-torchtpu-conv2d-lowering.md) | File-level trace of one `F.conv2d` through TorchTPU: ATen dispatcher → deferred op → StableHLO emission (`stablehlo.convolution` + bias `add`) → XLA compile (open StableHLO→HLO / closed TPU backend) → PjRT runtime. Verified against `google-pytorch/torch_tpu` @ `main` and `openxla/xla` @ `main`, 2026-11-01. |
