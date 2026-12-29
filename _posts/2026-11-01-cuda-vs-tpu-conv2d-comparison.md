@@ -8,9 +8,7 @@ description: "Same ATen funnel, two roads at the convolution dispatch: in-tree C
 
 # How `conv2d` is lowered: GPU (cuDNN) vs TPU (TorchTPU/XLA), side by side
 
-> A comparison of the two companion traces:
-> [cudnn-conv2d-lowering.md]({{ site.baseurl }}/cudnn-conv2d-lowering/) (PyTorch → cuDNN, verified
-> against `pytorch/pytorch` @ `cb9eb4b`, 2026-11-01) and
+> The GPU trace follows PyTorch → cuDNN at `pytorch/pytorch` revision `cb9eb4b`. For the TPU trace, see
 > [torchtpu-conv2d-lowering.md]({{ site.baseurl }}/torchtpu-conv2d-lowering/) (TorchTPU → XLA,
 > verified against `google-pytorch/torch_tpu` @ `main` and `openxla/xla` @ `main`,
 > 2026-11-01). Line numbers refer to those revisions; symbol names and file paths
@@ -402,8 +400,7 @@ A few points where the two roads are structurally the same:
    (Triton / cuDNN graphs) and AOT-compiled XLA are different pipelines on
    both sides — this comparison does not apply to them.
 3. On the GPU side, the **cuDNN v8 Frontend/Backend API is the default**; the
-   classic v7 API is retained behind `TORCH_CUDNN_V8_API_DISABLED=1`. Both are
-   traced in the [cuDNN doc]({{ site.baseurl }}/cudnn-conv2d-lowering/).
+   classic v7 API is retained behind `TORCH_CUDNN_V8_API_DISABLED=1`.
 4. Both closed stages (libcudnn, libtpu): every claim about them is about what
    is publicly *observable* (kernel names, debug logs, HLO dumps), not about
    their internals.
@@ -412,10 +409,7 @@ A few points where the two roads are structurally the same:
 
 ## Source anchors for this comparison
 
-The full source indices are in the two companion docs
-([cuDNN]({{ site.baseurl }}/cudnn-conv2d-lowering/#source-index),
-[TPU]({{ site.baseurl }}/torchtpu-conv2d-lowering/#source-index)); the fork and the
-comparison-critical lines:
+See the [TPU source index]({{ site.baseurl }}/torchtpu-conv2d-lowering/#source-index) for the full TPU trace. The table below links directly to both implementations.
 
 | Concern | GPU (`pytorch/pytorch` @ `cb9eb4b`) | TPU (`google-pytorch/torch_tpu` @ `main`) |
 |---|---|---|

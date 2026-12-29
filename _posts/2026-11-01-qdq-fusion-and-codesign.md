@@ -3,248 +3,185 @@ title: "Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins"
 date: 2026-11-01 10:00:00 +0100
 permalink: /qdq-fusion-and-codesign/
 tags: [quantization, triton, compiler]
-description: "Making a quantized reference model's forward fast without changing a single result: a fused quantize/dequantize Triton kernel (bit-exact by construction), on-device calibration min/max, and cached bounds — with per-forward launch and sync budgets."
+description: "Trace one activation through quantization and dequantization, then follow the GPU launches, scalar reads and copies behind a single forward pass."
 ---
 
 # Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins
 
-> Implementation notes on making a quantized reference model's forward fast **without changing a single
-> result** — for both the mixed-precision Tuner that evaluates it hundreds of times and the on-target (NPU)
-> compiler that consumes it. The centerpiece is a fused **quantize/dequantize (Q/DQ)** Triton kernel; the rest
-> is a set of bit-exact co-design changes that kill the kernel-launch and host↔device sync storms. Every change
-> is result-bit-exact and stays hardware-legal. The implementation half of
-> ["make the tuner faster"]({{ site.baseurl }}/making-the-tuner-faster/) — those "same answer, faster" wins, at the compiler level.
-> Measured 2026-10, A/B/A on the same host.
+What should happen to `0.625` when the only values a layer can represent nearby are `0.5` and `0.75`?
 
----
+Both are equally close. The reference formula gives **0.75**. Substituting a nearest-even rounding function gives **0.5** for that same example. It's a small test case for a problem that comes up whenever we try to run a quantized model faster. Which details of the calculation are we allowed to change?
 
-## TL;DR
+## One activation at a glance
 
-A small, op-heavy quantized reference model is not matmul-bound. It's **kernel-launch-bound and
-sync-bound**: every operator is `quantize → core → dequantize`, and the Q/DQ halves are each a short chain of
-small elementwise kernels. On one measured forward, the Q/DQ chain was **~85% of the compute kernels** and the
-forward ran **~2× longer than the GPU work itself** (CPU dispatch-bound). The fix is to co-design the *representation
-the NPU consumes* — how Q/DQ is expressed, how calibration stats flow, how quantizer params are stored — so the
-whole stack is leaner, **while the output stays bit-identical**.
+The [mixed-precision tuner]({{ site.baseurl }}/making-the-tuner-faster/) runs a reference model over and over to test possible bit widths. The model simulates the values an accelerator can represent while letting the next operator consume floating-point tensors.
 
-| Change | What it removes | Measured |
-|---|---|---|
-| **Fused Q/DQ Triton kernel** | ~2,600 elementwise launches/forward | eval pass 2.42 s → 1.13 s (2.14×); full run −27% |
-| **On-device calibration min/max** | ~79k host↔device syncs per calibration pass | calib 9.8 s → 2.8 s (0 DtoH) |
-| **Cached ReLU6 bound** | ~72 DtoH + 34 HtoD syncs/forward | DtoH 5,690 → 318/pass; CPU −21%; GPU mean util 22% → 89% |
-| **Dead-buffer removal + BN fast path** | ~204 clones + DtoD/forward; per-call BN recompute | eval pass −25%; full run −20% |
-| **Direct eval return (no clone/copy_)** | 736 DtoD memcpys/forward | CUDA events 4,166 → 3,430; forward −17.6% |
-| **Quantizer params as host scalars** | 0-dim tensor qparam handling | bit-exact; unblocks the on-target export scalar path |
-
-The one word that governs all of it: **bit-exact**. A speedup that changes the answer is a regression.
-
----
-
-## The frame: what the NPU compiles, and why the forward is the bottleneck
-
-The NPU compiles a **quantized reference model**. Every operator in it is a three-step sandwich:
-`quantize(input) → core_op → dequantize(output)`. For integer quantization the "quantize" is not one op — it's a
-short elementwise chain (scale, add zero-point, round, clamp, subtract zero-point, rescale). Multiply that by
-every quantizer in every layer, and a small model has hundreds of Q/DQ pairs per forward.
-
-I profiled one eager forward of such a model. The budget:
-
-| Component | Count | Note |
-|---|---|---|
-| `nn.Module.__call__` invocations | 618 | |
-| CUDA device events / forward | 4,166 | 11.2 ms of device time |
-| — compute kernels | 3,083 | 8.9 ms |
-| — — of which the **Q/DQ elementwise chain** | **~2,600** | **≥85% of compute kernels** |
-| — — of which conv / pool / BN | ~400 | the "real" ops |
-| — eval `clone` + `copy_` DtoD memcpys | 736 | most of the 2.4 ms memcpy time |
-| — other memcpys + memsets | ~347 | |
-| **CPU aten dispatch / launch** | **~26 ms** | **vs ~11 ms device work** |
-
-The punchline: **~26 ms of CPU dispatch against ~11 ms of GPU work** — the forward is CPU/launch-bound ~2×, and
-the Q/DQ chain (thousands of tiny elementwise launches) plus a few hundred DtoD copies are the dominant CPU
-cost. There's nothing here to "scale up"; there's a representation problem to fix. That's the whole game: make the
-model the NPU compiles (and the Tuner evaluates) leaner, **without moving a bit of the result**.
-
----
-
-## 1) Fuse the Q/DQ chain into one Triton kernel
-
-**Problem.** Each Q/DQ pair was ~7 small elementwise kernels (scale, +zero-point, `floor(x+0.5)`, clamp,
-−zero-point, /scale). Hundreds of pairs → thousands of kernels → thousands of CPU dispatches, and the GPU sits
-between them.
-
-**Design.** One elementwise Triton kernel per pair, computing both halves:
-
-```
-q = clamp( floor(x * scale + 0.5), qmin, qmax )   # quantize
-y = q / scale                                      # dequantize
+```text
+Previous layer      x = 0.625
+                       │
+Quantize (Q)        Multiply by 4        → 2.5
+                    Add 0.5             → 3.0
+                    Take the floor      → 3
+                    Clamp to [-128,127] → 3
+                       │
+                    Integer code          3
+                       │
+Dequantize (DQ)     Divide by 4          → 0.75
+                       │
+Next layer          y = 0.75
 ```
 
-**Why it's bit-exact *by construction* — not just "approximately equal."** The scale `2**(qlen − qm)` is a power
-of two, which is **exact in float32**. That means the *only* rounding anywhere in the whole chain is the single
-`+0.5` before `floor` (round-half-up). The eager chain and the fused kernel perform the same arithmetic in the
-same order, so the result is identical — no tolerance, no "within epsilon." (This is why you must never reach for
-`torch.round` / round-half-to-even here; it would change the bits.) There's also **no host↔device sync** in the
-kernel: its arguments (scale, qmin, qmax) are computed host-side from the integer quantizer format.
+Why immediately undo the scaling? Dividing by four restores the units. It can't recover the fraction lost when we chose the integer code. The next layer now sees the effect of quantization.
 
-**Safe by design.** It's **opt-in and OFF by default** — zero behavior change unless enabled — and it falls back
-to the eager path for anything off the plain formula: non-CUDA / non-f32 / non-contiguous inputs, missing Triton,
-or a quantizer that isn't the plain formula (e.g. a 4-bit codebook quantizer).
+This example uses a zero point of zero and a scale of four codes per unit. One step between codes represents 0.25. A compiler targeting an accelerator needs to preserve that interpretation of the codes. The GPU implementation below speeds up the reference calculation we use to evaluate it.
 
-**Measured.** Validation pass **2.42 s → 1.13 s (2.14×)**; a full tuning run **~27% faster** (285.7 s → 208.4 s).
-Bit-exactness was checked three ways: a grid of quantizer configs × shapes all `torch.equal` vs the eager path;
-the full validation set's loss and accuracy unchanged to the last bit; and the full tuning run produces an
-**identical tuned model**.
+## How expensive can a few arithmetic operations be?
 
----
+In an eager implementation, each line can launch a separate GPU kernel over the entire tensor. Follow one element through those launches.
 
-## 2) Keep calibration stats on-device (kill the sync storm)
+```text
+Separate operations
+    read x → scale → write temporary
+    read temporary → add → write temporary
+    read temporary → floor → write temporary
+    read temporary → clamp → write temporary
+    read temporary → rescale → write y
 
-**Problem.** In calibration mode, every quantizer round-tripped its running min/max to the host **per batch** —
-with on the order of 1,500 quantizers that's tens of thousands of DtoH syncs in a single calibration pass
-(~79k measured). Each one drains the GPU pipeline, exactly like a per-batch `.item()`.
-
-**Design.** Accumulate the running min/max **on the input device** (no round-trip per batch), and **finalize the
-quantizer format exactly once** when the stats are first consumed (at export / at the calibrate→eval transition):
-
-```
-per batch, per quantizer:   stats.min = min(stats.min, input.min())   # on-device
-                           stats.max = max(stats.max, input.max())    # on-device
-finalize:                    qformat = resolve(stats)                # once
+Fused operation
+    read x → scale → add → floor → clamp → rescale → write y
 ```
 
-**Why it's bit-exact.** Min and max are **exact, order-independent reductions** — the merged/finalized value is
-identical to the serial per-batch one, so the resolved quantizer format is unchanged. This same property is what
-makes **multi-GPU sharded calibration** bit-identical too: each device calibrates a disjoint batch shard and the
-per-quantizer min/max merge back exactly.
+The diagram omits zero-point adjustments. The full eager path took about seven launches per pair. On a small tensor, the CPU can spend longer preparing the next launch than the GPU spends doing the arithmetic.
 
-**Measured.** A single calibration pass: **9.8 s → 2.8 s with 0 DtoH syncs** (3.5× over the original, 12.3× over
-the pre-fix state). Every reported result across the bit-width grid matches the per-batch-sync baseline exactly.
+I counted events in one forward pass of a small reference model.
 
----
+| What ran | Count |
+|---|---:|
+| Compute kernels | 3,083 |
+| Of those, Q/DQ elementwise kernels | ~2,600 |
+| Device copies from the evaluation clone and copy path | 736 |
+| Other copies and memory fills | ~347 |
+| Total device events | 4,166 |
 
-## 3) Cache the ReLU6 quantized bound host-side
+About **84% of the compute launches** came from Q/DQ. That fraction counts launches. It doesn't tell us how much time the convolutions took. The timing clue was about 26 ms of CPU dispatch and launch activity alongside 11.2 ms of device work. Those intervals can overlap, so adding them would overstate elapsed time.
 
-**Problem.** A ReLU6 layer rebuilt its saturation bound on every call: a small pageable host→device copy, quantize
-it to a 0-dim device tensor, then the hard-tanh guard compares a float to that tensor — which **syncs to fetch the
-value**. Two pinned DtoH scalar fetches plus one HtoD **per ReLU6 layer, per forward**. With a couple of dozen ReLU6
-layers that's hundreds of syncs a forward.
+## What goes inside the fused kernel?
 
-**Design.** The quantized bound is a **pure function of the activation quantizer's host-side state**, so cache it
-host-side as a Python float, keyed on that full state (bit-width, offset, sign, calibrated min/max, eval mode):
+A Triton kernel can load a tile of values, compute the intermediate results locally, and store the final tile. Here's pseudocode for the zero-point-zero case above.
 
+```text
+for each tile in parallel:
+    index = tile_start + lane_offsets
+    valid = index < number_of_elements
+    x = load(input, index, mask=valid)
+
+    scaled = x * scale
+    code = floor(scaled + 0.5)
+    code = clamp(code, lowest_code, highest_code)
+    y = code / scale
+
+    store(output, index, y, mask=valid)
 ```
-bound = cache[state] or rebuild(state)     # a host float; rebuilt on any state change
-hardtanh(x, 0.0, bound)                    # scalar-bound clamp path — no device comparison
+
+The mask handles the last tile. For example, 1,000 elements split into tiles of 256 leave 232 valid positions in the fourth tile. The remaining 24 lanes must avoid reading or writing beyond the tensor.
+
+### The half-step test
+
+The reference uses `floor(scaled + 0.5)`. A nearest-even rounding function makes a different choice at some ties. Try both signs before looking at a validation score.
+
+| Input | Scaled | Reference code | Nearest-even code |
+|---:|---:|---:|---:|
+| 0.625 | 2.5 | 3 | 2 |
+| 0.875 | 3.5 | 4 | 4 |
+| −0.375 | −1.5 | −1 | −2 |
+| −0.625 | −2.5 | −2 | −2 |
+
+Testing only the second and fourth rows would miss the bug. I also want cases just to either side of a tie and at both ends of the code range. For example, `32.0 × 4` gives 128. Clamping to 127 makes the largest representable output **31.75**.
+
+The scales here are powers of two. Scaling a float32 value by a power of two is exact when the result stays in the normal representable range. That still leaves the addition, the rounding rule and the order of operations to check. I kept the arithmetic in float32 and compared outputs directly.
+
+### When should we use the original path?
+
+```text
+if fusion_enabled and Triton_available
+    and input_is_contiguous_float32_on_CUDA
+    and quantizer_matches_supported_formula:
+        run_fused_kernel()
+else:
+        run_reference_operations()
 ```
 
-The cache rebuilds automatically whenever any part of the state changes in place (calibration commits min/max, the
-calibrate↔eval flag flips, quantizers are re-created, `step()` runs) — so it can never go stale.
+A quantizer that looks up a value in a 4-bit codebook can have uneven distances between neighboring values. Multiplying by a single scale can't reproduce that mapping. Keeping the original implementation available also gives us a reference for every comparison.
 
-**Measured.** DtoH-pinned events **5,690 → 318 per pass** (72 → 4 per forward); CPU self time **−21%**; and on a
-full tuning run GPU utilization went from a CPU-bound **mean 22% to mean ~89%** (the GPU is now the ceiling).
-Bit-exact: a 30-check unit test (cold/warm, after `step()`, after an in-place format change, after deepcopy and
-pickle) all `torch.equal` vs the per-call re-derivation, plus the full tuning flow bit-identical.
+## How can reading one number stall calibration?
 
----
+During calibration, each quantizer tracks the smallest and largest values it has observed. The CPU used to request those numbers after every batch. A scalar is only a few bytes, but the CPU has to wait for the GPU to finish producing it.
 
-## 4) Stop doing dead work: dead-buffer removal + BN fast path
+```text
+Per batch, per quantizer
+    GPU computes a minimum → CPU waits and reads it
+    GPU computes a maximum → CPU waits and reads it
+    CPU updates the running range
 
-Two changes that stop paying for work whose result nobody needs:
+Keeping the range on the device
+    for each batch:
+        low  = device_min(low,  batch_min)
+        high = device_max(high, batch_max)
 
-- **Dead output buffer.** Every forward `detach().clone()`d every layer's output into a dictionary that **nothing
-  in the framework ever read** — ~204 clones + ~204 DtoD copies + retained GPU memory per forward, and it also
-  inflated the per-iteration `deepcopy` the Tuner does. Now gated off by default.
-- **BatchNorm eval fast path.** In eval mode the per-channel BN coefficients are constant, but the forward
-  recomputed them (`3× .to(device)` + `5× view().expand` + `sqrt(running_var + eps)`) per layer per forward. They're
-  now computed once per module and reused; the **element-wise values and op order are unchanged**, so the output is
-  bit-identical. (Careful here: invalidation must be explicit, because an in-place `.data.copy_` does *not* bump a
-  tensor's version counter.)
+    when evaluation or export needs the format:
+        finalize_range_once(low, high)
+```
 
-**Measured.** Calibrated validation pass **~25% faster**; full tuning run **~20% faster**. Bit-exact: per-module
-`torch.equal` vs the original formulation (cold/warm, after `step()`, after a training forward, after load and a
-pickle round-trip, across all BN/standardizer modules) with the full validation loss/accuracy unchanged.
+With roughly 1,500 quantizers, the profile showed around 79,000 synchronization events in one calibration pass. After the change, the measured accumulation pass had no device-to-host reads and took **2.8 seconds instead of 9.8**. The consumer still needs the final range. We moved that dependency to the point where the value is actually used.
 
----
+## Why would ReLU6 need a trip to the GPU?
 
-## 5) Return the eval result directly (drop the training-only clone/copy_)
+ReLU6 clips a value to the interval from zero to six. Six is constant, but the integer code that represents it depends on the activation format. At four codes per unit the upper bound is 24. At eight it becomes 48.
 
-**Problem.** The quantizer's fake-quantize step implements the straight-through estimator with a
-`clone(input)` + in-place `copy_(quantized)` — which matters for **backward**, but runs in **both** training and
-eval. In eval, the quantized value is already materialized in a fresh tensor; the clone+copy is pure waste (and was
-the 736 DtoD memcpys/forward in the budget above).
+The old path constructed a device scalar for six, quantized it, then asked the host to read the result for a clamp. The host already knew the format. It could compute and cache the bound itself.
 
-**Design.** In eval, return the already-quantized tensor directly; the training path is left byte-identical.
+```text
+key = snapshot_of_current_quantization_parameters()
+if key != cached_key:
+    cached_bound = quantize_scalar(6.0, key)
+    cached_key = key
 
-**Measured.** CUDA device events **4,166 → 3,430** — *exactly* the 736 DtoD memcpys and nothing else (verified by
-event-level diff); forward wall **−17.6%**; full validation pass **−16.5%**. Bit-exact by construction: the
-training path is untouched, so QAT bit-exactness is preserved.
+return clamp(activation_codes, 0, cached_bound)
+```
 
----
+The word **snapshot** matters. A tuner can change the scale in place. A cache keyed only by the identity of the quantizer would keep returning 24 after the scale doubled. A useful test is to warm the cache, change the scale on the same object, and check the next output against a fresh calculation.
 
-## 6) Quantizer params as host scalars
+Pinned device-to-host transfers fell from 5,690 to 318 per pass in this experiment. Keeping scale and zero point as host scalars also helped export. At the quantizer boundary, scalar inputs still needed conversion to tensors so that downstream integer operations received the type they expected.
 
-Small, but it mattered in a place I didn't expect. Quantizer params (scale / zero-point) were 0-dim tensors; making
-them plain host floats is bit-exact (a power-of-two scale is exact in f32) and removes a class of tiny copies for
-in-process models. The surprise: it turned out to be **required for the on-target export** — exporting a
-Python-float scalar through the quantize path had been doing pure-Python arithmetic that produced a float the
-integer ops reject. Normalizing non-tensor inputs (`as_tensor`) at the base quantize/dequantize restored the
-exact 0-dim behavior for scalars while leaving the tensor hot path a no-op. **Bit-exact, and it unblocked the export.**
+## Where did the other 736 copies come from?
 
----
+The training code used a straight-through estimator to propagate gradients through rounding. Its forward path cloned the input and copied the quantized result into the clone. In evaluation we already had a fresh tensor containing the desired values.
 
-### (And on the eval side, briefly)
+```text
+rounded = fake_quantize(input)
+if running_inference_without_gradients:
+    return rounded
+return original_training_path(input, rounded)
+```
 
-The forward wasn't the only CPU-bound piece — the validation/eval loop had the same shape of bug: per-image
-decode on the main thread, a per-batch `.item()` drain, and a data loader that read a `num_workers` setting it
-never passed through. Preloading the validation set into RAM, accumulating the loss **on the GPU with one `.item()`
-per pass**, and actually passing `num_workers`/`pin_memory` are the same "don't sync per batch, don't decode on
-the critical path" principle applied to the harness. Same bit-exact discipline; they belong to the validator, not
-the compiler, so they're a footnote here.
+The event count dropped from 4,166 to 3,430. The difference is exactly **736**. Checking the event types confirmed that the missing events were the expected device copies. Forward wall time fell by 17.6% in that test.
 
----
+Two other changes came from asking who would use a result next. A dictionary retained about 204 cloned layer outputs per forward with no reader. I removed those writes. Batch normalization had the opposite pattern. Every evaluation reused the same running statistics and parameters, so I cached the derived coefficients while that state stayed fixed.
 
-## The invariant: bit-exact and hardware-legal
+## Did one faster forward make tuning faster?
 
-Every change above obeys the same contract, because the model both feeds the Tuner's decisions and is what the NPU
-compiles — a changed bit is a changed answer:
+I ran the original implementation, the modified version, and the original again on the same host, starting a fresh process each time. These measurements cover separate experiments. Each row has its own baseline.
 
-- **Rounding is `floor(x + 0.5)`** — never round-half-to-even; re-association of the Q/DQ arithmetic is forbidden.
-- **float32, unchanged op order** — no fp16/autocast anywhere in the optimized path.
-- **The training path is byte-identical** — every eval-only shortcut sits behind a mode/training gate.
-- **Stale-cache protection** — any device-side cache is invalidated when the quantizer state it derives from
-  changes (a set offset must take effect; a mode flip must re-derive).
-- **Proof, not assertion** — per-batch losses bit-identical; full validation loss/accuracy unchanged; and a full
-  tuning run ends on a **bit-identical tuned model**.
+| Change | Measurement | Result |
+|---|---|---:|
+| Fuse Q/DQ | Validation pass | 2.42 s → 1.13 s |
+| Fuse Q/DQ | Full tuning run | 285.7 s → 208.4 s |
+| Keep calibration ranges on device | Calibration pass | 9.8 s → 2.8 s |
+| Remove unused buffers and reuse BatchNorm coefficients | Validation pass | ~25% less time |
+| Return the evaluation tensor directly | Validation pass | 16.5% less time |
 
-**Considered and rejected:** fp16/autocast (breaks bit-exactness); `cudnn.benchmark` / channels-last (measured no
-effect on this model). Bigger validation batches and `torch.compile` are available as opt-in levers but change the
-reported (batch-weighted) loss, so they're kept out of the deterministic default.
+Fusion more than doubled validation throughput in this test. The full run took about 27% less time because calibration, search decisions and other work still had to run. The detector in the companion post has a different timing breakdown.
 
----
+For correctness, I compared tensors across shapes and quantizer configurations with `torch.equal`, checked validation loss and accuracy, and compared the final tuned model. The measured runs agreed. Fusion remained opt-in.
 
-## Why this is co-design, not just "make it faster"
-
-None of this is "speed up one kernel." It's **redesigning the representation the NPU consumes** — how a
-quantized operator is expressed (one fused elementwise op instead of seven), how calibration state flows (on-device
-until a single finalize), and how quantizer parameters are stored (host scalars) — so that *the model the compiler
-compiles and the Tuner evaluates is simultaneously leaner and bit-identical*. The gains compound: the Tuner
-evaluates this forward hundreds of times, so a 2× per-eval win is a 2× win on the whole search; and because every
-change is result-bit-exact and hardware-legal, the NPU's outputs don't change at all. You get the speed for free,
-against the hardware contract.
-
-That's the co-design part: the speedup isn't a property of one component — it falls out of the *interface* between
-the reference model and the compiler being cleaner, with the bit-exact invariant held across the whole stack.
-
----
-
-## How the numbers were measured
-
-- **A/B/A on the same host**, clean and under matched background load; a fresh process per mode; full
-  validation passes and full tuning runs (not micro-benchmarks).
-- **Attribution by event-level CUDA profiling** — the per-forward budget and each change's delta are read off the
-  device-event / memcpy / sync counts, so a "2.14×" is tied to a specific removed kernel class, not a vibe.
-- **Bit-exactness proven, not assumed** — `torch.equal` on quantizer configs × shapes, full validation-set
-  loss/accuracy unchanged, and end-to-end tuned-model identity.
-- Model and stack identifiers are withheld; the workload is a small, op-heavy quantized reference model with a few
-  hundred Q/DQ pairs per forward.
+When a future implementation disagrees, I'd start with the four half-step inputs above. A single value like `0.625` can tell you which rounding rule changed before you have to debug a whole detector.

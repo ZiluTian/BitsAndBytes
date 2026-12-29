@@ -3,173 +3,154 @@ title: "When the customer says \"make the tuner faster\""
 date: 2026-11-01 11:00:00 +0100
 permalink: /making-the-tuner-faster/
 tags: [quantization, tuner, performance]
-description: "Field note on taking a mixed-precision PTQ tuner from \"too slow\" to provably faster on a real customer detector: profiled, found it CPU/IO-bound, shipped bit-exact fixes → 8.4× wall, all bit-identical."
+description: "Follow one detector evaluation from a proposed bit width to an accuracy verdict. Only one second of a 53-second evaluation went to GPU inference."
 ---
 
 # When the customer says "make the tuner faster"
 
-> A field note on taking a mixed-precision PTQ tuner from *"too slow"* to *provably* faster — on a real
-> customer detector, with the final model **bit-identical** to the slow run. No accuracy was traded; and a
-> faster-but-riskier search I **chose not to ship**. All figures are wall-clock A/B measurements against the
-> serial baseline, 2026-10.
+Suppose a tuning run takes two hours and fifteen minutes. You have a second GPU available. How much time could you save by making inference twice as fast?
 
----
+I timed one evaluation of an object detector. It took about **53 seconds**. GPU inference accounted for **one second**. Even if inference took no time at all, I would still be waiting about 52 seconds for the answer.
 
-## TL;DR
+What happens between the last convolution and the tuner's decision?
 
-- A customer said, effectively, *"make it faster."* That's the whole brief.
-- I took a **2 h 15 m** mixed-precision tuning run down to **16 m 09 s** — **8.4×** — with the final model
-  **bit-identical** to the slow run (same configuration, same AP, same decisions).
-- The clean, apples-to-apples number (parallel vs serial, *same* code): **3.18×**. Per tuning iteration:
-  **14.6×** (117 s → 8 s median).
-- I also built a search that ran **~5.4× faster** than the serial baseline and explored a *larger* space —
-  and **deliberately didn't ship it** as the default, because measured against the metric the customer lives
-  by it landed just under the accuracy floor.
+## One decision at a glance
 
-The shape of the post: vague ask → diagnosis → scoping → a provable win → a judgment call on what *not* to ship.
+```text
+Tuner        Pick a candidate set of 8-bit layers
+                │
+Validator    Run the detector on validation images
+                │
+GPU             └─► boxes and confidence scores
+                       │
+CPU          Decode boxes and remove duplicates
+                │
+Disk         Write predictions, then read them back
+                │
+Evaluator    Match detections to labeled objects
+                │
+             Compute average precision (AP)
+                │
+Tuner        Is AP at least 0.69?
+                ├─ yes → keep this candidate
+                └─ no  → revert the change
+```
 
----
+The file in the middle is worth a second look. It had exactly one reader, the next step in the same evaluation. Each time the tuner asked a question about precision, it wrote and parsed another **170 MB** of predictions.
 
-## The ask
+## What does the tuner change?
 
-It arrived as a short line:
+Mixed-precision post-training quantization lets different parts of a trained model use different bit widths. A layer has two choices we can vary independently. How many bits should store its weights? How many should represent its output activations?
 
-> "The tuner's too slow for our workflow. Can you make it faster?"
+Imagine three layers ranked by the measured effect of reducing their weight precision. We start with the least sensitive one.
 
-No target number. No deadline. No definition of "faster."
+```text
+                 Layer A    Layer B    Layer C
+Reference          16         16         16
+First trial         8         16         16
+Second trial        8          8         16
+Third trial         8          8          8
+```
 
-If you've done this work before you know the trap: read "faster" as "shave a constant somewhere" and hand back
-a 5% win that doesn't move the customer's day. I didn't. I treated it like any field problem — **find out what
-is actually slow, and find out what "faster" is allowed to mean** — before touching a line of code.
+Each row represents a complete model. A layer that looked harmless in isolation may behave differently once its inputs have already been rounded by another layer. That's why the tuner evaluates combinations.
 
-## What the tuner does
+For this detector the decision metric was AP at an intersection-over-union threshold of 0.5. The **0.5** governs whether a predicted box overlaps a labeled object enough to count as a match. The **0.69** is the minimum acceptable AP across the validation set.
 
-For context: our **mixed-precision Tuner** searches, per layer, over which quantizers stay at high precision
-(16-bit) and which drop to low precision (8-bit), under an **accuracy-acceptance floor**, to minimize memory
-for on-target (NPU) deployment. Two kinds of quantizers move per layer — **weights** and **output feature
-maps** — and the search walks a ladder of *"how many of the least-sensitive layers can I drop to 8-bit while
-still clearing the accuracy floor?"*
+## Where did the 53 seconds go?
 
-The customer's model was an **SSD/FPN-style object detector** — small 192×240 input, a few thousand validation
-images, roughly a million detection boxes per evaluation. The baseline: a serial single-GPU run of the full
-tuning task took **2 h 15 m**.
+The detector processed a few thousand images and produced roughly a million candidate boxes per evaluation. Here are the approximate stage timings from one profile.
 
-## First: what is this thing actually slow at?
+| Stage | Time |
+|---|---:|
+| Per-image postprocessing | 19.9 s |
+| Python non-maximum suppression | 16.4 s |
+| Write and parse predictions | 11.0 s |
+| Match predictions to labels | 3.0 s |
+| Reload ground truth | 1.5 s |
+| GPU inference | ~1 s |
 
-I profiled one full evaluation of the tuner's decision loop. The result was the whole story:
+The two largest entries both involve boxes. Consider a detector that predicts three boxes around the same car. Non-maximum suppression (NMS) keeps the highest-scoring box and discards sufficiently overlapping alternatives. It repeats that process for the remaining boxes.
 
-| Per-evaluation stage | Time |
-|---|---|
-| NMS — pure-Python loop | 16.4 s |
-| Per-image postprocess (Python) | 19.9 s |
-| Prediction JSON write + re-parse (~170 MB) | 11.0 s |
-| Ground-truth reload | 1.5 s |
-| COCO matcher | 3.0 s |
-| **GPU inference** | **~1 s** |
-| **Total** | **~53 s** |
+```text
+for each class:
+    pending = boxes_in_score_order_with_fixed_ties()
+    while pending is not empty:
+        winner = remove_first(pending)
+        keep(winner)
+        remove boxes whose overlap with winner exceeds the limit
+```
 
-Only about **one second of every ~53 was GPU**. Average GPU utilization was ~7% (p50 = 0%). What looked like a
-"GPU workload" was actually **CPU/IO-bound**: a million boxes per evaluation churned through Python NMS,
-per-image postprocessing, and a ~170 MB JSON file that was written and then immediately re-read.
+Moving this loop into compiled code cut NMS from **16.4 to 2.4 seconds**. Two details mattered. Equal scores had to select the same winner, and overlap calculations had to keep the same float32 arithmetic. A different winner can suppress a different set of neighbors. One tie can change several detections.
 
-The second hotspot was **calibration**. Every quantizer round-tripped its running min/max to the host on every
-batch; with on the order of 1,500 quantizers that's a host↔device **sync storm** — tens of thousands of syncs in
-a single calibration pass, each one draining the GPU pipeline and serializing the batches behind it.
+I also batched the transfers into two bulk copies, which sped up postprocessing by about 2.5×. The evaluator could accept predictions directly and reuse the same ground-truth object.
 
-## What "faster" was allowed to mean
+```text
+labels = load_ground_truth_once()
 
-This is the part that's easy to skip and wrong to skip. "Faster" splits into two incompatible meanings:
+evaluate(candidate):
+    predictions = []
+    for batch in validation_data:
+        outputs = run_detector(candidate, batch)
+        predictions.extend(decode_and_suppress_in_bulk(outputs))
+    return average_precision(predictions, labels)
+```
 
-- **Same answer, faster** — bit-identical output to the slow run. Provable. Safe to ship.
-- **Good-enough answer, faster** — a smarter search that skips work. Bigger win, but *I* own the accuracy risk.
+The best way to speed up that 170 MB file was to stop creating it.
 
-I asked which one the customer actually needed. The answer split the work into two deliverables — and it's why
-the story ends with a *win I shipped* and a *win I didn't*.
+## Where the second GPU helped
 
-## The fixes (shipped) — all bit-exact
+There are two different opportunities for parallel work. During **calibration**, the runtime observes the range of values reaching each quantizer. Each GPU can process a different shard of the calibration data. For one quantizer, the merge might look like this.
 
-Every change below preserves the exact final configuration and AP. The discipline was **AP-bit-exactness**: a
-speedup that changes the answer isn't a speedup, it's a regression.
+```text
+GPU 0 observes   [-3.5,  1.0] ─┐
+                              ├─► combined range [-3.5, 4.0]
+GPU 1 observes   [-2.0,  4.0] ─┘
+```
 
-| Change | Phase | Effect |
-|---|---|---|
-| **2-GPU sharded calibration + parallel evals** — one validator per GPU; calibration shards merged (min/max are exact, order-independent reductions, so the merge is bit-identical); independent evaluations run in parallel | calibration + every eval | ~2× device overlap |
-| **Compiled NMS** — identical float32 IoU arithmetic, identical tie-breaking order | eval postprocess | 16.4 s → 2.4 s |
-| **Batched postprocess** — two bulk device→host copies instead of a small copy per image | eval postprocess | ~2.5× |
-| **Drop the 170 MB JSON + cache ground truth** — pass predictions in-memory to the evaluator; cache the GT object instead of re-loading per call | eval | ~11 s removed |
-| **On-device running min/max** — accumulate calibration stats on-device, finalize exactly once | calibration | removes the sync storm |
-| **Cached ReLU6 bound + dead-buffer removal** — eliminate ~100 host↔device syncs per forward | every forward | ~100 syncs/forward removed |
-| **Fused quantize/dequantize kernel (opt-in)** — one elementwise kernel instead of ~7 per q/dq pair; bit-exact by construction (power-of-two scale, single +0.5 rounding) | every forward | 16 m 09 s → 14 m 12 s |
+For ordinary finite values, taking the smallest minimum and largest maximum gives the same range as scanning both shards together. Averaging the two maxima would give 2.5 and lose the observed value 4.0. This merge rule depends on the statistic being collected.
 
-Because every change is AP-invariant, the speedup carries no accuracy cost — and, checked directly, the
-keep/revert decisions and every ladder verdict are unchanged. The implementation of these — the fused Q/DQ kernel
-and the rest of the bit-exact compiler-side co-design changes, with per-forward budgets and invariants — is the
-subject of [Fusing the Q/DQ chain, and other bit-exact compiler-side co-design wins]({{ site.baseurl }}/qdq-fusion-and-codesign/).
+During **sensitivity testing**, both GPUs can evaluate different candidates built from the same reference. A trial that depends on an earlier verdict has to wait. The distinction is easiest to see in the inputs.
 
-## The numbers
+```text
+Independent probes
+    GPU 0    reference with A changed
+    GPU 1    reference with B changed
 
-Same task, same decision metric (AP@0.5, acceptance floor 0.69), same final configuration (all 60 feature-map
-layers + 37/49 weight layers at 8-bit):
+Dependent trial
+    wait for verdict on A
+    build next candidate from the accepted configuration
+```
 
-| Run | Wall | Per-iteration (median) |
-|---|---|---|
-| Baseline — 1 GPU, serial (Jan) | 2 h 15 m | 117 s |
-| Serial, current code (control) | 52 m | ~46 s |
-| **Parallel, 2-GPU (shipped)** | **16 m 09 s** | **8 s** |
-| **Parallel + fused q/dq (shipped)** | **14 m 12 s** | 8 s |
+Calibration also had a separate cost. Roughly 1,500 quantizers repeatedly asked the CPU to read small values from the GPU. Keeping running ranges on the device let the CPU queue the next batch sooner. The [companion walkthrough]({{ site.baseurl }}/qdq-fusion-and-codesign/) follows one of those reads and the kernels around it.
 
-- **3.18×** — parallel vs serial on the *same* codebase, bit-identical result. The clean, apples-to-apples number.
-- **8.4×** — vs the January baseline (**9.5×** with the fused kernel).
-- **14.6×** — per sensitivity iteration, 117 s → 8 s.
-- **Bit-identical** — same final configuration, same AP, same ladder verdicts. A diff you can run, not a promise.
+## Did the faster run make the same decisions?
 
-## The one I didn't ship
+I compared every keep or revert decision, the verdicts for the ranked combinations, the final configuration and the AP. All matched exactly across these runs. The final model used 8 bits for all 60 output activation quantizers and 37 of 49 weight quantizers.
 
-I also built a **proxy-guided search**: measure per-layer quantization distortion in a single reference forward
-(zero full evaluations), fit a cost model, solve the bit-width selection exactly off-GPU, and confirm with one
-or two full evaluations. It ran **14 full evaluations instead of 67** — ~5.4× faster than the serial control —
-and it explored a *larger* space (weights and activations jointly, rather than one at a time).
+| Run | Elapsed time | Median sensitivity iteration |
+|---|---:|---:|
+| Original single-GPU run | 2 h 15 min | 117 s |
+| Updated serial control | ~52 min | ~46 s |
+| Two GPUs | 16 min 09 s | 8 s |
+| Two GPUs with optional Q/DQ fusion | 14 min 12 s | 8 s |
 
-On paper: ship it.
+The original and updated serial rows show how much had already changed before adding parallelism. The two-GPU run took about a third of the updated serial time. The **8.4×** overall improvement compares 16 min 09 s with the original 135 minutes and includes all the intervening changes.
 
-I didn't. Measured against the metric the customer actually lives by — **AP, not wall time** — it landed just
-under the acceptance floor (about 0.004 below). The cause was instructive: accuracy damage on this detector is
-**super-additive**. A few critical layers — and their interactions — dominate, so a per-layer model that prices
-layers independently under-predicts any subset that contains a critical layer; and the baseline margin was thin
-to begin with. (One of the probe configurations I measured actually *cleared* the bar; the strategy only returns
-its confirmed solution, so it didn't.)
+These are elapsed times for whole runs from the tuning logs. The 53-second profile above covers one evaluation. A sensitivity iteration can include additional work, so multiplying that profile by the number of iterations won't reconstruct the total.
 
-So I kept the exhaustive search as the accuracy-critical default and made the fast search **opt-in**, documented
-exactly where it holds and where it doesn't. The decision to *withhold* a 5.4× number that would have quietly
-missed the customer's bar is the part I'd be proudest of in a review.
+## Could we skip most evaluations?
 
-## What "make it faster" actually taught me
+I tried estimating the distortion introduced by each layer in one reference pass. A solver could then choose weight and activation widths together using the estimates. That reduced the number of full evaluations from **67 to 14** and ran about 5.4× faster than the updated serial control.
 
-The brief was three words. The work was four things:
+The returned configuration missed the AP floor by about **0.004**. To see how this can happen, imagine a reference AP of 0.700 and two changes that each cost 0.004 in isolation.
 
-1. **Diagnose before optimizing.** The slowness wasn't in any one function — it was that the "GPU" task was
-   CPU/IO-bound, and that calibration had a sync storm.
-2. **Scope the ambiguity.** "Faster" split into *same answer* vs *good enough*, and the customer's answer
-   determined everything.
-3. **Ship the provable win.** 3.18× (8.4–9.5×), bit-identical, diff-able.
-4. **Hold the line on the risky one.** Measure against the metric the customer lives by, and say no to a faster
-   number that misses the bar.
+```text
+Estimated AP together    0.700 − 0.004 − 0.004 = 0.692
+Acceptance floor                                  0.690
+```
 
-If you take one line: when a customer says "make it faster," the deliverable isn't a faster number. It's a faster
-number you can **defend** — and an honest map of where the faster number stops being safe.
+The estimate leaves room for only 0.002 of additional loss. If the changes amplify one another, the combined model can fall below the floor. The solver can find the best answer to the estimated problem and still pick a model that fails validation.
 
-More and more of my work has taken this shape: a vague customer ask, real production constraints, a provable win,
-and a judgment call on what *not* to ship. I've been calling it performance work. It reads, to me, like field work.
+One of the measured probes actually cleared the floor. The search returned only its designated final candidate, so that passing probe never became the answer. That's a useful distinction when debugging a search. Log both the best feasible configuration visited and the one the algorithm returns.
 
----
-
-## How the numbers were measured
-
-- **Apples-to-apples.** Parallel vs serial ran on the same codebase and the same inputs; the January baseline is
-  the customer's prior reference run.
-- **Bit-identical, end-to-end.** The final configuration, the AP, and every keep/revert and ladder verdict were
-  diffed and match across runs — the speedup changes only the wall time to reach the *same* answer.
-- **Wall time** is first-to-last timestamp inside the tuning log (the A/B control figures are orchestrator wall,
-  same basis).
-- Model and codebase identifiers are withheld; the workload is a small-input SSD/FPN-style object detector with
-  ~1M boxes per evaluation.
+I kept the shortcut optional. For the default run, the most useful comparison was the sequence of decisions. If two runs disagree, the first differing verdict tells me exactly which candidate to replay.
