@@ -10,7 +10,7 @@ description: "Follow a heap request through ecall, the machine-mode trap handler
 
 Imagine stepping through `malloc(1024)` on a bare-metal board. The debugger lands in the exception handler. The cause register reads **11**. Did the allocator just crash?
 
-On RISC-V, 11 means the CPU executed an **environment call** (`ecall`) in machine mode. The program deliberately triggered a synchronous exception to ask its execution environment for a service. On this board, firmware provides the service. The whole round trip stays in machine mode.
+On RISC-V, 11 means the CPU executed an **environment call** (`ecall`) in machine mode. The program deliberately triggered a synchronous exception to ask its execution environment for a service. On an SoC board running bare-metal code, firmware can provide that service. The whole round trip stays in machine mode.
 
 Let's trace one possible runtime design. All addresses are illustrative. The easiest way to see how the return path works is to ask for **zero bytes of growth** first.
 
