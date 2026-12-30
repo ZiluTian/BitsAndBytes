@@ -10,6 +10,8 @@ and source-level code traces.
 | Doc | What it covers |
 |---|---|
 | [Firmware programming on RISC-V](_posts/2026-12-29-bare-metal-boot.md) | Build a timer-driven program from reset to main, then link, download and verify it. |
+| [[NPU Programming - Part 1]: Interrupt deep dive](_posts/2026-12-29-interrupt-programming.md) | How a RISC-V core takes an interrupt: the CSRs hardware writes, the vector table and its slots, the entry wrapper that bridges to C, identify–dispatch–ack at the controller, and `mret` back. |
+| [[NPU Programming - Part 2]: C runtime startup and early boot](_posts/2026-12-30-crt-startup.md) | Trace an anonymized BSP bring-up file: hand-walked constructor arrays, then clocks → console → interrupts → DMA → caches → payload, and why the order is not negotiable. |
 | [Beyond Saturation: What a Passing INT8 Test Can Hide](_posts/2026-12-29-beyond-saturation.md) | Trace a rounding error through an INT8 clamp and work backwards to generate interior, boundary and overflow tests. |
 | [[CUDA Simulator - Series 1/2] Memory lifetime and coherence in a CUDA simulator backend](_posts/2026-12-29-cuda-simulator-backend.md) | Part 1 traces a use-after-free across Python and C, and a stale copy that returned plausible wrong numbers, back to the reference-counted mirror mechanism that keeps the two copies coherent. |
 | [[CUDA Simulator - Series 2/2] Speeding Up CUDA Simulation with Reusable Scratchpads and 2D Copies](_posts/2026-12-29-cuda-simulator-memory.md) | Part 2 traces allocation overhead and millions of small copies to their source, then measures the effect of each round of changes. |
