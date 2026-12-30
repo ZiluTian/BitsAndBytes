@@ -87,6 +87,8 @@ Two consequences shape everything downstream:
     bltz    a5, _halt            /* test for interrupt (most significant bit is set) */
 ```
 
+Two instructions are doing the work. **`csrr a5, mcause`** is a *CSR read* — it copies the named control register into a general-purpose register (`a5`). It belongs to the small family that is the only way software touches the CSRs in the table above: `csrr` reads a CSR, `csrw` writes one, and `csrrw` does both in a single atomic step — write a new value, get the old one back — which is exactly what the lock-free stack-pointer swap below needs. (**`bltz a5, _halt`** is *branch if less than zero*: it jumps to `_halt` when the signed value in `a5` is negative. Because the interrupt flag is bit 31, the sign bit, a negative `mcause` *means* "this was an interrupt," so one `bltz` classifies the trap with no mask or compare.)
+
 Here the test *halts* the machine — this entry is the exception handler, and an interrupt arriving here means the vector table or `mtvec` was misconfigured. More on that guard below.
 
 ## Setting up the vector table
@@ -167,7 +169,30 @@ Two properties of step 3 deserve emphasis. **`MIE` is cleared by hardware**, so 
 
 ### Sleeping with `wfi`
 
-The companion instruction is `wfi`: the core stops executing and idles until a pending, enabled interrupt wakes it — the standard "wait for the next tick" in a timer-driven loop. The spec leaves the exact wake rules to implementations, and platforms routinely add their own wake-enable overrides so that *masked* sources can still wake the core (the interrupt then simply stays pending until unmasked). [Part 2]({{ '/crt-startup/' | relative_url }}) shows one such override being programmed during bring-up. A wakeup alone proves nothing about *why* you woke, so a correct loop re-checks its condition after every `wfi` — the interrupt path and the poll path must agree.
+The companion instruction is `wfi` — **Wait For Interrupt**. It is not a CSR but an instruction in the SYSTEM opcode space, a sibling of `ecall`, `ebreak` and `mret`. It parks the hart in a low-power idle until something worth trapping on appears, then resumes at the instruction right after it — the standard "wait for the next tick" in a timer-driven loop:
+
+```c
+mtimer_set_deadline(next_tick);   /* program mtimecmp */
+__asm__ volatile("wfi");          /* idle until something wakes us */
+/* ...re-check the real condition here... */
+```
+
+Three properties govern its use, and each is a reason not to trust `wfi` blindly:
+
+- **It is a hint, not a command.** The spec lets an implementation treat `wfi` as a no-op — a core that would rather keep running simply falls through. Correctness must never depend on `wfi` actually sleeping.
+- **The wake rule is implementation-defined.** A core typically wakes on an interrupt that is both pending (`mip`) and enabled, but many platforms also wake on *masked* pending sources — a "wake-enable override" that pulls the core out of idle while the source stays masked from trapping (it then simply remains pending until unmasked). [Part 2]({{ '/crt-startup/' | relative_url }}) shows one such override being programmed during bring-up.
+- **It acknowledges nothing.** When the core wakes, the event is still pending — or was never taken because it was masked. A wakeup says only that *something* happened, not *what*. The wake and the reason for it are decoupled.
+
+The last property dictates the shape of every `wfi` loop: re-read the real state after each wake, and go back to sleep if the condition still is not met.
+
+```c
+while (!condition_met) {
+    wfi;                          /* wake for ANY reason */
+    /* the ISR set a flag or counter — re-check it here */
+}
+```
+
+A spurious wake — a masked source, an implementation-defined event, or a no-op `wfi` — is harmless: the loop re-checks, finds the condition unmet, and sleeps again. And `wfi` is not a return; it touches neither `mepc` nor `mret`. If the waking interrupt is enabled and globally on, *taking* it is a separate event: hardware traps, writes the trap CSRs, and you eventually `mret` back to the instruction after the `wfi`. The interrupt path and the poll path must agree on the same state, because `wfi` guarantees neither.
 
 ## The entry wrapper: bridging hardware to C
 
@@ -175,7 +200,7 @@ The slot's jump lands on an **entry**. Before any C code runs, three things must
 
 There are two routes to a working entry:
 
-**Route 1 — the compiler writes it.** A C function declared with the trap attribute gets a generated prologue and epilogue:
+**Route 1 — the compiler writes it.** A C function declared with the trap attribute gets a generated **prologue** — the entry sequence that allocates the stack frame and saves the registers the handler is about to use — and a matching **epilogue** that restores them and returns:
 
 ```c
 void mti_isr(void) __attribute__ ((interrupt ("machine"), section (".text.isr")));
@@ -214,7 +239,7 @@ Each piece answers a question you will be asked:
 - **Why build a frame on the *current* stack?** This is single-context bare metal: there is one stack, and the trap frame lives below whatever `sp` the interrupted code had. It is safe as long as the frame fits in the stack's remaining headroom. The alternative — the classic technique — is to keep a dedicated trap stack pointer in `mscratch` and swap `sp` to it at entry and back at exit; that matters for multi-context systems and for deep handler call chains, and it is one `csrrw` in the prologue. This image doesn't need it.
 - **Why save `ra`, `t0`–`t6`, `a0`–`a7`?** Those are exactly the registers the C calling convention lets a callee clobber. The interrupted program is entitled to find all of them unchanged after `mret`; the handler is free to use them, so the wrapper must. `s0`–`s11` are callee-saved and need no saving *unless the wrapper itself uses them* — this one repurposes `s0`, so it saves it first.
 - **Why save FP registers?** Hardware saves nothing on trap. If the handler — or any C function it calls — touches `ft0`–`ft11`/`fa0`–`fa7`, the interrupted program's FP state is gone unless the wrapper saves it. And saving is only legal if the FP unit is *on*: `mstatus.FS` must be non-zero. [Part 2]({{ '/crt-startup/' | relative_url }}) shows the bring-up setting `FS` to dirty in the same write that re-enables `MIE` — a hard-float build that forgets it executes its first FP instruction into a disabled unit.
-- **Why `mret` and not `ret`?** `ret` is `jr ra` — it returns to a *call site*. The trap resume point is not in `ra`; it's in `mepc`, and only `mret` knows to also restore `MIE` from `MPIE`. A handler that ends with `ret` "returns" to garbage.
+- **Why `mret` and not `ret`?** They return to different places under different contracts. `ret` is a *function* return — a pseudo-instruction for `jr ra`, jumping back to whoever called this function. `mret` is a *trap* return: it jumps to `mepc` (wherever the interrupted program stopped) and restores `MIE` from `MPIE`, putting interrupts back exactly as they were before the trap. The resume point was never in `ra`, so a handler that ends with `ret` "returns" to garbage — and even if `ra` happened to hold the right address, `ret` would still leave `MIE` in the wrong state.
 
 The 192-byte frame is the wrapper's private layout — what matters is that every save has a mirrored restore, and that the offsets used by C code (next section) match.
 
