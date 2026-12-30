@@ -1,12 +1,12 @@
 ---
-title: "Adding CUDA to a CPU Simulator Without Copying Every Layer Back"
+title: "Memory lifetime and coherence in a CUDA simulator backend"
 date: 2026-12-29 03:00:00 +0000
 permalink: /cuda-simulator-backend/
 tags: [cuda, simulation, systems]
-description: "How I kept intermediate results on the GPU while preserving Python access to every layer, and why the last Python view could disappear before C finished using a buffer."
+description: "Why the last Python view can disappear before C finishes using a buffer."
 ---
 
-# Adding CUDA to a CPU Simulator Without Copying Every Layer Back
+# Memory lifetime and coherence in a CUDA simulator backend
 
 *Accelerating a neural network simulator · Part 1 of 2*
 
@@ -316,7 +316,7 @@ The regression test runs a model, releases the device resources, repeats the rel
 
 ## Correct results were the first milestone
 
-Every rule above ended in a test. Rules are only as good as their verification, and verification came before speed: a fast wrong answer is worse than a slow right one. I checked CPU and CUDA execution on the same models and compared output bytes against reference runs. Across three device families, the GPU dumps matched the CPU dumps byte for byte. I also checked that the packaged libraries exposed the expected functions: a passing test against a local build offers little assurance if users load a different binary.
+Every rule above ended in a test. Rules are only as good as their verification, and verification came before speed: a run can finish successfully and still return wrong numbers. I checked CPU and CUDA execution on the same models and compared output bytes against reference runs. Across three device families, the GPU dumps matched the CPU dumps byte for byte. I also checked that the packaged libraries exposed the expected functions: a passing test against a local build offers little assurance if users load a different binary.
 
 The first performance measurements were less encouraging. On one small-image workload, the CUDA simulator took about **2.5 times as long as the CPU simulator**. Keeping intermediates on the GPU had removed one source of unnecessary work. It had left two others inside the native implementation.
 

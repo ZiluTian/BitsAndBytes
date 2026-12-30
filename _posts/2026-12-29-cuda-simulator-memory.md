@@ -12,7 +12,7 @@ description: "How reusing GPU workspaces and copying padded tensors one channel 
 
 The first CUDA version of the simulator took about 20 seconds to process ten small images. The CPU version finished the same work in roughly eight seconds.
 
-In [Part 1]({{ site.baseurl }}/cuda-simulator-backend/), I described how I kept intermediate results on the GPU between layers. That solved the problem of unnecessary transfers between CPU and GPU. It still left the simulator allocating temporary memory and copying data **within** the GPU every time a layer ran.
+In [Part 1]({{ site.baseurl }}/cuda-simulator-backend/), I described a reference-counted mirror mechanism that keeps intermediate results on the GPU and the two copies coherent: a single record shared by every view of a host allocation tracks which copy holds the latest data, and the reference count keeps the GPU allocation alive after the last Python view disappears. That still left the simulator allocating temporary memory and copying data **within** the GPU every time a layer ran.
 
 I investigated those costs separately, and each fix became a small rule: hand a finished workspace to the next caller, describe a padded tensor as one rectangle per channel, and give a long-lived result an owner. The first change reduced the ten-image run to about 4.5 seconds. A later profile revealed a different problem: the simulator was making millions of copy requests, each moving an average of just 26 bytes.
 
