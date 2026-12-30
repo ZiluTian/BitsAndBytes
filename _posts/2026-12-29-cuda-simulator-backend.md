@@ -1,5 +1,5 @@
 ---
-title: "Memory lifetime and coherence in a CUDA simulator backend"
+title: "[CUDA Simulator - Series 1/2] Memory lifetime and coherence in a CUDA simulator backend"
 date: 2026-12-29 03:00:00 +0000
 permalink: /cuda-simulator-backend/
 tags: [cuda, simulation, systems]

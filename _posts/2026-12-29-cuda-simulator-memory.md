@@ -1,5 +1,5 @@
 ---
-title: "Speeding Up CUDA Simulation with Reusable Scratchpads and 2D Copies"
+title: "[CUDA Simulator - Series 2/2] Speeding Up CUDA Simulation with Reusable Scratchpads and 2D Copies"
 date: 2026-12-29 03:01:00 +0000
 permalink: /cuda-simulator-memory/
 tags: [cuda, simulation, performance]
