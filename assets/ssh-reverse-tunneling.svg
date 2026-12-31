@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 404" width="640" height="404">
+  <style>
+    text { font: 17px system-ui,sans-serif; text-anchor:middle; fill:#192d42 }
+    .node { fill:#e6eef8; stroke:#91aac5 }
+    .name { font-weight:700; font-size:20px }
+    .route { fill:#067263; font-weight:600 }
+    .setup { fill:#2866ba; font-weight:600 }
+    .blocked { fill:#b32638; font-weight:600 }
+    @media (prefers-color-scheme:dark) {
+      text { fill:#e6edf3 }
+      .node { fill:#172941; stroke:#54749a }
+      .route { fill:#5ee0bd }
+      .setup { fill:#87baff }
+      .blocked { fill:#ff8994 }
+    }
+  </style>
+  <defs>
+    <marker id="blue" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" fill="#4687dc"/></marker>
+    <marker id="green" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" fill="#119a83"/></marker>
+  </defs>
+  <rect class="node" x="8" y="12" width="164" height="378" rx="12"/>
+  <rect class="node" x="468" y="12" width="164" height="212" rx="12"/>
+  <rect class="node" x="468" y="302" width="164" height="88" rx="12"/>
+  <text class="name" x="90" y="49">Machine 0</text>
+  <text class="name" x="550" y="49">Machine 1</text>
+  <text class="name" x="550" y="353">Machine 2</text>
+  <text x="90" y="77">SSH client</text>
+  <text x="550" y="77">SSH server</text>
+  <text class="setup" x="320" y="78">1. Open SSH connection</text>
+  <path d="M172 99H463" stroke="#4687dc" stroke-width="3" marker-end="url(#blue)"/>
+  <text class="route" x="320" y="146">2. Send request back</text>
+  <text class="route" x="320" y="169">through that connection</text>
+  <path d="M468 188H177" stroke="#119a83" stroke-width="3" marker-end="url(#green)"/>
+  <path d="M550 224V251 M550 275V302" stroke="#db5363" stroke-width="3" stroke-dasharray="6 5"/>
+  <path d="M542 255L558 271M558 255L542 271" stroke="#db5363" stroke-width="4"/>
+  <text class="blocked" x="445" y="269">No direct access</text>
+  <text class="route" x="320" y="331">3. Forward to Machine 2</text>
+  <path d="M172 351H463" stroke="#119a83" stroke-width="3" marker-end="url(#green)"/>
+</svg>
