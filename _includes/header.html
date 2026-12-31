@@ -1,4 +1,4 @@
-<header class="site-header{% if page.layout == 'post' %} site-header-sticky{% endif %}">
+<header class="site-header{% if page.layout == 'post' or page.url == '/' %} site-header-sticky{% endif %}">
   <div class="wrap header-inner">
     <a class="site-title" href="{{ '/' | relative_url }}">{{ site.title | escape }}</a>
     <span class="site-author">Zilu Tian</span>
