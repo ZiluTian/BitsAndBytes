@@ -6,11 +6,12 @@ tags: [mcp, agents, tools, opencode]
 description: "One ~25-line Python process, one config entry, three ways to call it: raw JSON-RPC over stdio, a scripted `opencode run`, and inside a live agent session — with the actual request and response bytes. Plus a follow-up generalizing the skeleton to CodeGraph, a real 11-tool semantic-graph server."
 ---
 
-# [MCP] Setup a hello-world MCP server
+# [MCP] Setup a hello-world MCP server {: .no_toc}
 
 **On this page**
 
-{::toc}
+* placeholder
+{:toc}
 
 The Model Context Protocol sounds like infrastructure, but at the transport level it is just **JSON-RPC 2.0 over stdin/stdout**. An MCP server is a program that the agent host spawns as a subprocess, handshakes with, asks "what tools do you have?", and then calls those tools like functions. This post builds the smallest server that is still real — one `echo` tool in ~25 lines of Python — connects it to [OpenCode](https://opencode.ai), and invokes it three different ways, with the actual responses pasted from live runs. Versions used throughout: OpenCode v2.7.0, Python 3.12.11, `mcp` SDK 2.4.1.
 
