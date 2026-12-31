@@ -6,7 +6,8 @@ tags: [mcp, agents, tools, opencode]
 description: "One ~25-line Python process, one config entry, three ways to call it: raw JSON-RPC over stdio, a scripted `opencode run`, and inside a live agent session — with the actual request and response bytes. Plus a follow-up generalizing the skeleton to CodeGraph, a real 11-tool semantic-graph server."
 ---
 
-# [MCP] Setup a hello-world MCP server {: .no_toc}
+# [MCP] Setup a hello-world MCP server
+{:.no_toc}
 
 **On this page**
 
