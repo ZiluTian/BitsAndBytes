@@ -7,6 +7,12 @@ description: "How a RISC-V core takes an interrupt: the CSRs hardware writes, th
 ---
 
 # Interrupt deep dive
+{:.no_toc}
+
+**On this page**
+
+* placeholder
+{:toc}
 
 An interrupt is the core's only contract with the outside world. Everything the firmware does — service a DMA completion, wake from a timed sleep, notice a peripheral's flag — begins with the core suspending whatever it was doing and jumping to code *you* chose. Between the event and your C function there is a chain: pending bits, enable bits, a vector table, a hand-written entry wrapper, a dispatch loop, an acknowledge, and a return instruction that is not `ret`.
 

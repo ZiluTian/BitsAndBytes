@@ -7,6 +7,12 @@ description: "Why the last Python view can disappear before C finishes using a b
 ---
 
 # Memory lifetime and coherence in a CUDA simulator backend
+{:.no_toc}
+
+**On this page**
+
+* placeholder
+{:toc}
 
 *Accelerating a neural network simulator · Part 1 of 2*
 

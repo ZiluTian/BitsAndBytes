@@ -7,6 +7,12 @@ description: "What a real firmware image does between the reset jump and main: r
 ---
 
 # C runtime startup and early boot
+{:.no_toc}
+
+**On this page**
+
+* placeholder
+{:toc}
 
 [Firmware programming on RISC-V]({{ '/bare-metal-boot/' | relative_url }}) has shown a minimal example of early boot on a bare metal machine: one core that owns everything, RAM alive at reset, a UART and a timebase that work without being initialized, no linked libraries. Its startup code was a dozen instructions — set `sp`, zero BSS, install the trap table, call one C function, call `main`.
 

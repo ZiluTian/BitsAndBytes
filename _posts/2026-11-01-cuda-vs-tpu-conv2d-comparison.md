@@ -7,6 +7,12 @@ description: "Same ATen funnel, two roads at the convolution dispatch: in-tree C
 ---
 
 # How `conv2d` is lowered: GPU (cuDNN) vs TPU (TorchTPU/XLA), side by side
+{:.no_toc}
+
+**On this page**
+
+* placeholder
+{:toc}
 
 > The GPU trace follows PyTorch → cuDNN at `pytorch/pytorch` revision `cb9eb4b`. The TPU trace follows TorchTPU → XLA on the `main` branches of `google-pytorch/torch_tpu` and `openxla/xla` as of 2026-11-01. Use symbol names and file paths if line numbers have shifted.
 

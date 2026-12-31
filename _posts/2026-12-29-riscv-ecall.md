@@ -7,6 +7,12 @@ description: "Follow a heap request through ecall, the machine-mode trap handler
 ---
 
 # From ecall to mret — Tracing a RISC-V Heap Request
+{:.no_toc}
+
+**On this page**
+
+* placeholder
+{:toc}
 
 Imagine stepping through `malloc(1024)` on a bare-metal board. The debugger lands in the exception handler. The cause register reads **11**. Did the allocator just crash?
 

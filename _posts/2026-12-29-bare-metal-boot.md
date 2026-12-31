@@ -7,6 +7,12 @@ description: "Build a timer-driven RISC-V program from reset to main. Set up RAM
 ---
 
 # Firmware programming on RISC-V
+{:.no_toc}
+
+**On this page**
+
+* placeholder
+{:toc}
 
 What has to work before a bare-metal C program can count one second? Let's write a program that increments a counter every millisecond and reports it once a second. It's small enough to follow all the way from the first instruction to the first timer interrupt.
 
