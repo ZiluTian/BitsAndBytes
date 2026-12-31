@@ -1,6 +1,11 @@
-<header class="site-header">
+<header class="site-header{% if page.layout == 'post' %} site-header-sticky{% endif %}">
   <div class="wrap header-inner">
-    <a class="site-title" href="{{ '/' | relative_url }}">{{ site.title | escape }}</a>
+    <div>
+      <a class="site-title" href="{{ '/' | relative_url }}">{{ site.title | escape }}</a>
+      {% if page.layout == 'post' %}
+        <span class="site-author">by {{ site.author | escape }}</span>
+      {% endif %}
+    </div>
     <nav class="site-nav" aria-label="Main">
       <a href="{{ '/' | relative_url }}">Posts</a>
       <a href="{{ '/about/' | relative_url }}">About</a>
